@@ -1,0 +1,1282 @@
+/* ===== 基础重置 ===== */
+* {
+  box-sizing: border-box;
+}
+
+html,
+body {
+  height: 100%;
+  /* 禁止浏览器把双指/触控板手势用于页面缩放（只允许平移） */
+  /* 禁止浏览器把双指手势用于整页缩放；保留 pan 以便目录等 UI 仍可触摸滚动 */
+  touch-action: pan-x pan-y;
+}
+
+body {
+  margin: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  background: #525659;
+  color: #e8e8e8;
+  font-family: -apple-system, "Segoe UI", "Microsoft YaHei", Roboto, sans-serif;
+  font-size: 13px;
+  -webkit-font-smoothing: antialiased;
+}
+
+/* ===== 顶部工具栏（允许换行，窄屏不溢出） ===== */
+.toolbar {
+  flex: 0 0 auto;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 16px;
+  padding: 8px 16px;
+  background: #2b2f36;
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.35);
+  z-index: 10;
+}
+
+.group {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.group-right {
+  margin-left: auto;
+}
+
+.toolbar button {
+  height: 28px;
+  padding: 0 12px;
+  border: 1px solid #4a505a;
+  border-radius: 4px;
+  background: #3a404a;
+  color: #e8e8e8;
+  font-size: 12px;
+  font-family: inherit;
+  cursor: pointer;
+  transition: background-color 0.15s ease, border-color 0.15s ease;
+}
+
+.toolbar button:hover:not(:disabled) {
+  background: #4a515d;
+  border-color: #5d6572;
+}
+
+.toolbar button:active:not(:disabled) {
+  background: #2f343c;
+}
+
+.toolbar button:disabled {
+  opacity: 0.4;
+  cursor: default;
+}
+
+.toolbar button.ghost {
+  background: transparent;
+  border-style: dashed;
+  color: #9aa0a6;
+}
+
+/* 批注模式激活态：实心高亮，和「临时按钮」区分开 */
+.toolbar button.ghost.is-active {
+  background: #2f5fa8;
+  border-style: solid;
+  border-color: #6b8fd4;
+  color: #fff;
+}
+
+.toolbar button.ghost.is-active:hover:not(:disabled) {
+  background: #376cbd;
+}
+
+.page-info {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  min-width: 68px;
+  color: #c7ccd3;
+  font-variant-numeric: tabular-nums;
+}
+
+.page-sep {
+  color: #6c737d;
+}
+
+.page-input {
+  width: 62px;
+  height: 26px;
+  padding: 0 6px;
+  border: 1px solid #4a505a;
+  border-radius: 4px;
+  background: #23272d;
+  color: #e8e8e8;
+  font-family: inherit;
+  font-size: 12px;
+  text-align: center;
+}
+
+.page-input:focus,
+.select:focus {
+  outline: none;
+  border-color: #6b8fd4;
+}
+
+.field {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: #aeb4bd;
+  white-space: nowrap;
+}
+
+.select {
+  height: 28px;
+  padding: 0 6px;
+  border: 1px solid #4a505a;
+  border-radius: 4px;
+  background: #3a404a;
+  color: #e8e8e8;
+  font-family: inherit;
+  font-size: 12px;
+}
+
+.zoom-label {
+  min-width: 46px;
+  text-align: center;
+  color: #c7ccd3;
+  font-variant-numeric: tabular-nums;
+}
+
+/* ===== 搜索框 ===== */
+.search-group {
+  gap: 4px;
+}
+
+.search-input {
+  width: 132px;
+  height: 26px;
+  padding: 0 8px;
+  border: 1px solid #4a505a;
+  border-radius: 4px;
+  background: #23272d;
+  color: #e8e8e8;
+  font-family: inherit;
+  font-size: 12px;
+}
+
+.search-input:focus {
+  outline: none;
+  border-color: #6b8fd4;
+}
+
+.search-input::placeholder {
+  color: #6c737d;
+}
+
+.case-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 0 2px;
+  color: #aeb4bd;
+  font-size: 12px;
+  cursor: pointer;
+  user-select: none;
+}
+
+.case-toggle input {
+  width: 13px;
+  height: 13px;
+  margin: 0;
+  accent-color: #6b8fd4;
+}
+
+.search-count {
+  min-width: 46px;
+  text-align: center;
+  color: #8b929c;
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+
+/* 搜索高亮：CSS Custom Highlight API */
+::highlight(pdf-search-all) {
+  background-color: rgba(255, 214, 0, 0.45);
+}
+
+::highlight(pdf-search-current) {
+  background-color: rgba(255, 145, 0, 0.85);
+}
+
+.status {
+  max-width: 260px;
+  overflow: hidden;
+  color: #8b929c;
+  font-size: 12px;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+/* ===== 多页滚动容器（虚拟列表的滚动根） ===== */
+.scroller {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow: auto;
+  background: #525659;
+  /* 触摸手势完全交给 JS：双指缩放 PDF、单指拖拽平移，浏览器不会缩放整个网页 */
+  touch-action: none;
+  overscroll-behavior: contain;
+}
+
+/* ===== 页面容器：三种布局 =====
+   页间距 / 留白 / 单页尺寸由 viewer.js 写成 CSS 变量，缩放时只需改变量 */
+.pages {
+  position: relative;
+  /* 橡皮筋位移放在页面占位块上，并由这里裁掉溢出，避免撑大滚动容器的 scrollWidth */
+  overflow: clip;
+  /* 允许页面阴影（最多外扩 5px）画到裁切边界外，修复最后一页底部阴影被截断 */
+  overflow-clip-margin: 16px;
+  /* 自己按内容宽高撑开（页面比视口大时才由它提供横向滚动范围），
+     同时保持窄页面在视口内居中。 */
+  width: max-content;
+  min-width: 100%;
+  --page-gap: 16px;
+  --page-padding: 24px;
+  --page-w: 0px;
+  --page-h: 0px;
+}
+
+/* 单页：纵向排列。占位块用 margin auto 居中；内容超宽时退回左对齐，便于横向滚动 */
+.layout-single {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: var(--page-gap);
+  padding: var(--page-padding);
+}
+
+.layout-single .page-placeholder {
+  margin-left: auto;
+  margin-right: auto;
+}
+
+/* 双页：两列网格。safe center 保证内容比容器宽时不会把左边裁掉 */
+.layout-double {
+  display: grid;
+  grid-template-columns: repeat(2, max-content);
+  justify-content: center;
+  justify-content: safe center;
+  justify-items: center;
+  align-content: start;
+  gap: var(--page-gap);
+  padding: var(--page-padding);
+}
+
+/* 横向：一行排开，由滚动容器的 X 轴滚动 */
+.layout-horizontal {
+  display: flex;
+  flex-direction: row;
+  align-items: flex-start;
+  gap: var(--page-gap);
+  padding: var(--page-padding);
+  width: max-content;
+}
+
+/* 占位块：常用情况靠 --page-w/--page-h 统一撑开；页面尺寸不一致时由 JS 写 inline 尺寸 */
+.page-placeholder {
+  position: relative;
+  flex: 0 0 auto;
+  width: var(--page-w);
+  height: var(--page-h);
+  background: #fff;
+  /* 阴影最大外扩 5px，小于最小页间距 6px：不能跨到相邻页面上 */
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.38);
+}
+.page-placeholder.edge-move {
+  will-change: transform;
+}
+.pages.edge-settling .page-placeholder.edge-move {
+  transition: transform .28s cubic-bezier(.22, .8, .25, 1);
+}
+
+.page-canvas {
+  display: block;
+  width: 100%;
+  height: 100%;
+}
+
+/* 批注模式占位块：大图还没铺上时先给灰底，避免白屏 */
+.page-placeholder.is-annotate {
+  background: #eceff3;
+}
+
+/* ===== 批注模式：大图作底 + 批注层 ===== */
+.page-image-layer {
+  position: absolute;
+  inset: 0;
+  z-index: 0;
+  overflow: hidden;
+  background: #eef0f3;
+}
+
+/* 低清缩略图垫底：大图生成要几百毫秒，先让页面有内容 */
+.page-image-thumb {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+}
+
+/* 高清大图：CSS 尺寸永远等于布局尺寸。缩放时先被拉伸（变糊可接受），
+   新图生成后再淡入替换，绝不在手势中重绘 */
+.page-image-big {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+}
+
+.page-image-big.is-visible {
+  animation: page-image-in 180ms ease-out both;
+}
+
+/* 批注墨迹层：背景 < 荧光笔层/普通笔迹层（顺序可切换）< 实时绘制层 */
+.page-annotation-layer {
+  position: absolute;
+  inset: 0;
+  z-index: 2;
+  pointer-events: none;
+}
+
+/* 画布只覆盖「视口附近」的取景区域，位置/尺寸由 JS 写 inline style */
+.page-annotation-layer canvas {
+  position: absolute;
+  display: block;
+}
+
+/* 荧光笔层：不接收事件；z-index 由 JS 按“下方/上方”设置 */
+.annotation-highlighter {
+  z-index: 1;
+  pointer-events: none;
+}
+
+/* 普通笔迹层：只展示，不接收事件 */
+.annotation-history {
+  z-index: 2;
+  pointer-events: none;
+}
+
+/* 实时绘制层：唯一接收 pointer 事件的一层（永远在最上） */
+.annotation-active {
+  z-index: 5;
+  pointer-events: auto;
+  /* 禁止浏览器默认触控行为：单指书写、双指交给 viewer 捏合缩放 */
+  touch-action: none;
+  cursor: crosshair;
+}
+
+/* ===== 页内加载转圈（页面中心的小圆环，不是整页遮罩、不模糊页面） ===== */
+.page-loading {
+  display: none;
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  z-index: 8;
+  width: 34px;
+  height: 34px;
+  margin: -17px 0 0 -17px;
+  align-items: center;
+  justify-content: center;
+  border-radius: 50%;
+  background: rgba(255, 255, 255, 0.78);
+  box-shadow: 0 1px 6px rgba(0, 0, 0, 0.16);
+  pointer-events: none;
+}
+.page-loading.is-visible {
+  display: flex;
+}
+.page-loading-spinner {
+  box-sizing: border-box;
+  width: 18px;
+  height: 18px;
+  border-radius: 50%;
+  border: 2px solid rgba(17, 17, 17, 0.16);
+  border-top-color: rgba(17, 17, 17, 0.62);
+  animation: page-loading-spin 0.8s linear infinite;
+}
+@keyframes page-loading-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+html[data-theme="dark"] .page-loading {
+  background: rgba(30, 30, 32, 0.78);
+  box-shadow: 0 1px 6px rgba(0, 0, 0, 0.5);
+}
+html[data-theme="dark"] .page-loading-spinner {
+  border-color: rgba(255, 255, 255, 0.2);
+  border-top-color: rgba(255, 255, 255, 0.76);
+}
+
+@keyframes page-image-in {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+/* ===== 文字层（选择 / 复制） ===== */
+.text-layer {
+  position: absolute;
+  inset: 0;
+  overflow: hidden;
+  line-height: 1;
+  text-size-adjust: none;
+  user-select: text;
+  z-index: 2;
+  /* 布局/样式/绘制隔离：文字层挂载或重建只影响本层，不牵连整页 canvas 与相邻页；
+     滚动时也不会因其它层的变更而整层重排。 */
+  contain: layout style paint;
+}
+
+.text-layer span {
+  position: absolute;
+  color: transparent;
+  white-space: pre;
+  transform-origin: 0 0;
+  cursor: text;
+}
+
+.text-layer ::selection {
+  background: rgba(66, 133, 244, 0.35);
+}
+
+/* 缩放过程中文字层位置会失效，先隐藏 */
+.pages.is-zooming .text-layer {
+  visibility: hidden;
+}
+
+/* 滚动期间不绘制文字层（透明文字只用于选择/复制/搜索，视觉上不可见）：
+   滚动帧只画 canvas，避免上百个绝对定位 span 的文字整形/绘制拖慢低端机；
+   停滚后（is-scrolling 移除）立即恢复。visibility 不改变布局与文字内容，
+   因此选择、复制、搜索高亮都不受影响。 */
+html.is-scrolling .text-layer {
+  visibility: hidden;
+}
+
+/* ===== 目录面板 ===== */
+.outline-panel {
+  position: fixed;
+  top: 0;
+  bottom: 0;
+  left: 0;
+  z-index: 60;
+  display: flex;
+  flex-direction: column;
+  width: min(320px, 86vw);
+  background: #23272d;
+  box-shadow: 2px 0 16px rgba(0, 0, 0, 0.45);
+}
+
+.outline-panel[hidden] {
+  display: none;
+}
+
+.outline-head {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  height: 44px;
+  padding: 0 12px 0 16px;
+  border-bottom: 1px solid #343a42;
+  color: #e8e8e8;
+  font-weight: 600;
+}
+
+.outline-close {
+  width: 26px;
+  height: 26px;
+  padding: 0;
+  border: 1px solid transparent;
+  border-radius: 4px;
+  background: transparent;
+  color: #9aa0a6;
+  font-size: 16px;
+  line-height: 1;
+  cursor: pointer;
+}
+
+.outline-close:hover {
+  background: #343a42;
+  color: #e8e8e8;
+}
+
+.outline-list {
+  flex: 1 1 auto;
+  overflow: auto;
+  padding: 6px 0 16px;
+}
+
+.outline-empty {
+  padding: 16px;
+  color: #8b929c;
+}
+
+.outline-item {
+  display: block;
+  width: 100%;
+  padding: 5px 12px 5px calc(12px + var(--depth, 0) * 14px);
+  border: 0;
+  background: transparent;
+  color: #c7ccd3;
+  font-size: 12.5px;
+  font-family: inherit;
+  line-height: 1.4;
+  text-align: left;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  cursor: pointer;
+}
+
+.outline-item:hover:not(:disabled) {
+  background: #2f3540;
+  color: #fff;
+}
+
+.outline-item:disabled {
+  color: #6c737d;
+  cursor: default;
+}
+
+/* ===== 响应式：窄屏收敛工具栏 ===== */
+@media (max-width: 900px) {
+  .toolbar {
+    gap: 6px 10px;
+    padding: 6px 10px;
+  }
+
+  .field-label {
+    display: none;
+  }
+
+  .status {
+    max-width: 120px;
+  }
+}
+
+@media (max-width: 640px) {
+  .group-right {
+    margin-left: 0;
+  }
+
+  .toolbar button {
+    padding: 0 8px;
+  }
+
+  .page-info {
+    min-width: 56px;
+  }
+}
+
+/* ===== 全屏模式切换遮罩 ===== */
+.mode-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 200;
+  display: grid;
+  place-items: center;
+  background: rgba(18, 21, 26, 0.62);
+  backdrop-filter: blur(3px);
+  opacity: 0;
+  transition: opacity 0.18s ease;
+}
+
+.mode-overlay[hidden] {
+  display: none;
+}
+
+.mode-overlay.is-visible {
+  opacity: 1;
+}
+
+.mode-overlay-card {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 16px 22px;
+  border-radius: 10px;
+  background: #23272d;
+  box-shadow: 0 10px 36px rgba(0, 0, 0, 0.5);
+  color: #e8e8e8;
+  font-size: 13px;
+}
+
+.mode-overlay-spinner {
+  width: 18px;
+  height: 18px;
+  border: 2px solid #4a505a;
+  border-top-color: #6b8fd4;
+  border-radius: 50%;
+  animation: mode-spinner 0.7s linear infinite;
+}
+
+@keyframes mode-spinner {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+/* 批注模式下滚动区底色略深，和浏览模式区分开 */
+body.mode-annotate .scroller {
+  background: #41454c;
+}
+/* 批注模式：文本搜索入口整体置灰（文本功能禁用） */
+/* 批注模式：文本搜索整组直接隐藏（不是置灰） */
+body.mode-annotate .search-group {
+  display: none;
+}
+/* ===== 分块补丁（超高倍缩放时按屏幕 1:1 像素渲染的高清小块） ===== */
+.page-tile-layer {
+  position: absolute;
+  inset: 0;
+  z-index: 1;
+  overflow: hidden;
+  pointer-events: none;
+}
+
+/* 一代分块的容器：自身尺寸为 0，子块绝对定位；缩放过渡时整组 scale */
+.tile-group {
+  position: absolute;
+  left: 0;
+  top: 0;
+  width: 0;
+  height: 0;
+  transform-origin: 0 0;
+}
+
+.tile-group.is-legacy {
+  will-change: transform, opacity;
+}
+
+.tile-group.is-fading {
+  opacity: 0;
+  transition: opacity 0.15s ease;
+}
+
+.page-tile {
+  position: absolute;
+  display: block;
+}
+
+.page-tile.is-ready {
+  animation: page-tile-in 0.15s ease-out both;
+}
+
+@keyframes page-tile-in {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+/* ===== 批注模式底部工具栏（样式与顶部工具栏一致） ===== */
+.annotate-toolbar {
+  flex: 0 0 auto;
+  border-top: 1px solid #3a404a;
+  box-shadow: 0 -1px 4px rgba(0, 0, 0, 0.35);
+}
+
+.annotate-toolbar[hidden] {
+  display: none;
+}
+
+/* ===== 批注工具按钮 ===== */
+.tool-btn {
+  min-width: 46px;
+}
+
+.tool-btn.is-active {
+  background: #2f5fa8;
+  border-color: #6b8fd4;
+  color: #fff;
+}
+
+.tool-split {
+  display: inline-flex;
+  align-items: stretch;
+}
+
+.tool-split .tool-btn {
+  border-top-right-radius: 0;
+  border-bottom-right-radius: 0;
+}
+
+.tool-split .menu-btn {
+  height: 28px;
+  padding: 0 7px;
+  margin-left: -1px;
+  border: 1px solid #4a505a;
+  border-left-color: #343a42;
+  border-radius: 0 4px 4px 0;
+  background: #3a404a;
+  color: #c7ccd3;
+  font-size: 11px;
+  font-family: inherit;
+  cursor: pointer;
+}
+
+.tool-split .menu-btn:hover:not(:disabled) {
+  background: #4a515d;
+}
+
+.tool-split .menu-btn:disabled {
+  opacity: 0.4;
+  cursor: default;
+}
+
+/* 工具 cursor：手型时墨迹层不接收事件，交给 viewer 平移 */
+body.tool-hand .annotation-active {
+  pointer-events: none;
+  cursor: grab;
+}
+
+body.tool-pen .annotation-active,
+body.tool-highlighter .annotation-active {
+  cursor: crosshair;
+}
+
+body.tool-eraser .annotation-active {
+  cursor: cell;
+}
+
+.scroller.pan-enabled {
+  cursor: grab;
+}
+
+.scroller.pan-enabled.is-panning {
+  cursor: grabbing;
+}
+
+/* ===== 二级设置面板 ===== */
+.tool-popover {
+  position: fixed;
+  z-index: 220;
+  min-width: 244px;
+  padding: 10px 12px;
+  border: 1px solid #4a505a;
+  border-radius: 8px;
+  background: #23272d;
+  box-shadow: 0 8px 28px rgba(0, 0, 0, 0.5);
+  color: #e8e8e8;
+  font-size: 12px;
+}
+
+.tool-popover[hidden] {
+  display: none;
+}
+
+.popover-title {
+  margin-bottom: 8px;
+  color: #c7ccd3;
+  font-weight: 600;
+}
+
+.popover-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 7px 0;
+}
+
+.popover-label {
+  flex: 0 0 64px;
+  color: #aeb4bd;
+  white-space: nowrap;
+}
+
+.popover-row-check {
+  justify-content: flex-start;
+}
+
+.popover-row-check input {
+  width: 14px;
+  height: 14px;
+  margin: 0 0 0 auto;
+  accent-color: #6b8fd4;
+}
+
+.popover-row input[type='range'] {
+  flex: 1 1 auto;
+  width: 96px;
+  accent-color: #6b8fd4;
+  cursor: pointer;
+}
+
+.popover-row output {
+  min-width: 32px;
+  color: #c7ccd3;
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+
+.popover-color {
+  width: 42px;
+  height: 24px;
+  padding: 0;
+  border: 1px solid #4a505a;
+  border-radius: 4px;
+  background: #23272d;
+  cursor: pointer;
+}
+
+.segmented {
+  display: inline-flex;
+  flex: 1 1 auto;
+}
+
+.segmented .seg-btn {
+  height: 26px;
+  padding: 0 10px;
+  border: 1px solid #4a505a;
+  background: #2b2f36;
+  color: #c7ccd3;
+  font-family: inherit;
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.segmented .seg-btn + .seg-btn {
+  border-left: 0;
+}
+
+.segmented .seg-btn:first-child {
+  border-radius: 4px 0 0 4px;
+}
+
+.segmented .seg-btn:last-child {
+  border-radius: 0 4px 4px 0;
+}
+
+.segmented .seg-btn.is-active {
+  background: #2f5fa8;
+  border-color: #6b8fd4;
+  color: #fff;
+}
+
+.segmented .seg-btn:hover:not(.is-active) {
+  background: #343a42;
+}
+
+.annotate-hint {
+  color: #8b929c;
+  font-size: 12px;
+}
+
+@media (max-width: 640px) {
+  .annotate-hint {
+    display: none;
+  }
+}
+/* 手设置弹层里的小字说明 */
+.popover-note {
+  padding: 2px 2px 0;
+  font-size: 11px;
+  line-height: 1.4;
+  color: #8b93a1;
+}
+
+.mode-overlay-body {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 220px;
+}
+
+.mode-overlay-detail {
+  color: #a8b0bc;
+  font-size: 12px;
+  line-height: 1.4;
+  min-height: 16px;
+  white-space: pre-line;
+}
+/* 导出进度浮窗：固定在右上角、pointer-events:none，不阻挡任何操作 */
+.export-toast {
+  position: fixed;
+  top: 64px;
+  right: 14px;
+  z-index: 190;
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  max-width: 320px;
+  padding: 10px 14px;
+  border-radius: 10px;
+  background: #23272d;
+  color: #e8e8e8;
+  box-shadow: 0 10px 30px rgba(0, 0, 0, 0.45);
+  font-size: 13px;
+  line-height: 1.35;
+  pointer-events: none;
+}
+
+.export-toast[hidden] {
+  display: none;
+}
+
+.export-toast-spinner {
+  flex: none;
+  width: 14px;
+  height: 14px;
+  margin-top: 2px;
+  border: 2px solid #4a505a;
+  border-top-color: #6b8fd4;
+  border-radius: 50%;
+  animation: mode-spinner 0.7s linear infinite;
+}
+
+.export-toast-body {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+}
+
+.export-toast-detail {
+  color: #a8b0bc;
+  font-size: 12px;
+  white-space: pre-line;
+  word-break: break-word;
+}
+
+/* 设置面板标题行 + 右上角关闭按钮 */
+.popover-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 8px;
+}
+
+.popover-head .popover-title {
+  margin-bottom: 0;
+}
+
+.popover-close {
+  flex: none;
+  width: 22px;
+  height: 22px;
+  padding: 0;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: #aeb4bd;
+  font-size: 16px;
+  line-height: 1;
+  cursor: pointer;
+}
+
+.popover-close:hover {
+  background: #343a42;
+  color: #ffffff;
+}
+
+/* ===== 悬浮式快速滚动条 =====
+   1) 隐藏原生滚动条，避免占用宽度（自定义条是完全浮层，不挤视图）
+   2) fixed 浮层 z-index 高于页面/批注层，低于全屏遮罩与设置面板 */
+.scroller {
+  scrollbar-width: none;
+  -ms-overflow-style: none;
+}
+
+.scroller::-webkit-scrollbar {
+  width: 0;
+  height: 0;
+}
+
+.quick-scroll {
+  position: fixed;
+  z-index: 150;
+  border-radius: 8px;
+  background: rgba(255, 255, 255, 0.08);
+  opacity: 0;
+  transition: opacity 0.22s ease;
+  pointer-events: none;
+  touch-action: none;
+}
+
+.quick-scroll.is-visible {
+  pointer-events: auto;
+}
+
+.quick-scroll[hidden] {
+  display: none;
+}
+
+.quick-scroll.is-visible {
+  opacity: 1;
+}
+
+.quick-scroll.is-vertical {
+  width: 8px;
+}
+
+.quick-scroll.is-horizontal {
+  height: 8px;
+}
+
+.quick-scroll-thumb {
+  position: absolute;
+  border-radius: 8px;
+  background: rgba(226, 232, 240, 0.55);
+  box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.12);
+  transition: background 0.15s ease;
+}
+
+.quick-scroll.is-vertical .quick-scroll-thumb {
+  left: 0;
+  width: 100%;
+}
+
+.quick-scroll.is-horizontal .quick-scroll-thumb {
+  top: 0;
+  height: 100%;
+}
+
+.quick-scroll:hover .quick-scroll-thumb,
+.quick-scroll-thumb:hover {
+  background: rgba(244, 247, 251, 0.85);
+}
+
+/* 工具按钮选中态：特异性要压过 .toolbar button:hover，否则鼠标不移开时看不到选中效果 */
+.toolbar .tool-btn.is-active,
+.toolbar .tool-btn.is-active:hover:not(:disabled),
+.toolbar .tool-btn.is-active:active:not(:disabled) {
+  background: #2f5fa8;
+  border-color: #6b8fd4;
+  color: #ffffff;
+}
+
+/* 阶段八：空白虚拟页白底（批注/浏览两种模式都适用） */
+.page-image-layer.is-blank {
+  background: #ffffff;
+}
+
+.blank-page-canvas {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  background: #ffffff;
+  pointer-events: none;
+}
+
+.page-placeholder.is-blank-page,
+.page-placeholder.is-annotate.is-blank-page {
+  background: #ffffff;
+}
+
+/* 浏览模式的只读墨迹叠加层：在文字层之上，但不接收指针事件 */
+.page-annotation-readonly {
+  z-index: 3 !important;
+  pointer-events: none;
+}
+
+/* collapsible outline rows */
+.outline-row {
+  display: flex;
+  align-items: center;
+  padding-left: calc(6px + var(--depth, 0) * 14px);
+}
+
+.outline-row .outline-item {
+  flex: 1 1 auto;
+  width: auto;
+  min-width: 0;
+  padding: 5px 12px 5px 6px;
+}
+
+.outline-toggle,
+.outline-toggle-spacer {
+  flex: 0 0 20px;
+  width: 20px;
+  height: 24px;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: #8b929c;
+  font-size: 11px;
+  line-height: 24px;
+  text-align: center;
+  cursor: pointer;
+}
+
+.outline-toggle:hover {
+  color: #ffffff;
+}
+
+.outline-toggle.is-collapsed {
+  color: #c7ccd3;
+}
+
+.outline-children[hidden] {
+  display: none;
+}
+/* color presets + custom color */
+.popover-row-colors {
+  display: block;
+}
+
+.color-presets {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin: 8px 0 9px;
+}
+
+.color-swatch {
+  width: 18px;
+  height: 18px;
+  padding: 0;
+  border: 1px solid rgba(255, 255, 255, 0.22);
+  border-radius: 50%;
+  cursor: pointer;
+}
+
+.color-swatch:hover {
+  transform: scale(1.12);
+}
+
+.color-swatch.is-active {
+  box-shadow: 0 0 0 2px #23272d, 0 0 0 4px #6b8fd4;
+}
+
+.color-custom {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  color: #aeb4bd;
+  font-size: 12px;
+}
+
+.color-custom-input {
+  margin-left: auto;
+}
+/* outline header: collapse/expand all + close */
+.outline-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.outline-action {
+  height: 24px;
+  padding: 0 8px;
+  border: 1px solid #4a505a;
+  border-radius: 4px;
+  background: #2c313a;
+  color: #c7ccd3;
+  font-size: 11.5px;
+  font-family: inherit;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.outline-action:hover {
+  background: #3a404a;
+  color: #ffffff;
+}
+/* unsaved-changes dialog */
+.unsaved-dialog {
+  position: fixed;
+  inset: 0;
+  z-index: 320;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 20px;
+  background: rgba(8, 10, 14, 0.62);
+}
+
+.unsaved-dialog[hidden] {
+  display: none;
+}
+
+.unsaved-card {
+  width: min(460px, 92vw);
+  padding: 18px 18px 14px;
+  border: 1px solid #4a505a;
+  border-radius: 10px;
+  background: #23272d;
+  box-shadow: 0 18px 50px rgba(0, 0, 0, 0.6);
+  color: #e8e8e8;
+}
+
+.unsaved-title {
+  font-size: 15px;
+  font-weight: 600;
+  margin-bottom: 8px;
+}
+
+.unsaved-text {
+  color: #aeb4bd;
+  font-size: 12.5px;
+  line-height: 1.6;
+  margin-bottom: 14px;
+}
+
+.unsaved-actions {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.unsaved-actions button {
+  height: 34px;
+  padding: 0 12px;
+  border: 1px solid #4a505a;
+  border-radius: 5px;
+  background: #2c313a;
+  color: #e8e8e8;
+  font-size: 13px;
+  font-family: inherit;
+  cursor: pointer;
+}
+
+.unsaved-actions button:hover {
+  background: #3a404a;
+}
+
+.unsaved-actions .unsaved-cancel {
+  height: 28px;
+  margin-top: 2px;
+  background: transparent;
+  border-color: transparent;
+  color: #8b929c;
+  font-size: 12px;
+}
+/* drag & drop PDF hint */
+body.is-file-dragging::after {
+  content: "松开以打开 PDF";
+  position: fixed;
+  inset: 12px;
+  z-index: 330;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border: 2px dashed #6b8fd4;
+  border-radius: 12px;
+  background: rgba(20, 26, 36, 0.72);
+  color: #dfe7f5;
+  font-size: 18px;
+  pointer-events: none;
+}

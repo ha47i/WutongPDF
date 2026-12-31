@@ -1,0 +1,1145 @@
+/**
+ * ui-bindings.js — 新 UI 与底层业务/引擎之间唯一的 DOM 适配层。
+ * 新 UI 的 DOM 查询、事件绑定、状态同步只在这个文件里处理。
+ * 底层引擎不感知新 UI 的选择器；旧节点仅通过 legacy-bridge 兼容。
+ */
+
+const $ = (selector, root = document) => root.querySelector(selector);
+const $$ = (selector, root = document) => [...root.querySelectorAll(selector)];
+
+function safeOn(el, type, handler, options) {
+  if (el) el.addEventListener(type, handler, options);
+}
+
+export function initUiBindings(app) {
+  const legacy = $('#legacy-ui');
+  const legacyEl = (id) => document.getElementById(id);
+  const clickLegacy = (id) => legacyEl(id)?.click();
+  const body = document.body;
+
+  /* ---------------- 新 UI 关键节点 ---------------- */
+  const ui = {
+    pageTxt: $('#pageTxt'),
+    zoomTxt: $('#zoomTxt'),
+    menuZoomVal: $('#menuZoomVal'),
+    annotLong: $('#annotLong'),
+    annotShort: $('#annotShort'),
+    btnAnnot: $('#btnAnnot'),
+    btnOpen: $('#btnOpen'),
+    btnToc: $('#btnToc'),
+    btnPrev: $('#btnPrev'),
+    btnNext: $('#btnNext'),
+    btnPageNum: $('#btnPageNum'),
+    btnView: $('#btnView'),
+    viewTxt: $('#viewTxt'),
+    viewMenu: $('#viewMenu'),
+    menuViewMode: $('#menuViewMode'),
+    btnZoomIn: $('#btnZoomIn'),
+    btnZoomOut: $('#btnZoomOut'),
+    btnZoomVal: $('#btnZoomVal'),
+    btnRotate: $('#btnRotate'),
+    btnSave: $('#btnSave'),
+    btnSaveAs: $('#btnSaveAs'),
+    btnMore: $('#btnMore'),
+    topMoreMenu: $('#topMoreMenu'),
+    jumpPanel: $('#jumpPanel'),
+    jumpInput: $('#jumpInput'),
+    btnJumpGo: $('#btnJumpGo'),
+    searchPanel: $('#searchPanel'),
+    searchInput: $('#searchInput'),
+    btnSearchGo: $('#btnSearchGo'),
+    swCase: $('#swCase'),
+    btnPrevHit: $('#btnPrevHit'),
+    btnNextHit: $('#btnNextHit'),
+    hitInfo: $('#hitInfo'),
+    toast: $('#toast'),
+    panel: $('#panel'),
+    pTitle: $('#pTitle'),
+    tocDrawer: $('#tocDrawer'),
+    tocScrim: $('#tocScrim'),
+    tocBody: $('#tocDrawer .toc-body'),
+    dockMain: $('#dockMain'),
+    dockItems: $$('#dockMain .item'),
+    indWrap: $('#indWrap'),
+    moreMenu: $('#moreMenu'),
+    moreBtn: $('#moreBtn'),
+    moreItems: $$('#moreMenu .more-item'),
+    bottomActs: $$('.bottom > .dock.side .act'),
+  };
+
+  const state = {
+    searchCase: false,
+    toastTimer: 0,
+    lastStatus: '',
+    tocLoaded: false,
+    outline: [],
+    panelTool: null,
+    syncing: false,
+    initialScrollDone: false,
+    lastTotal: 0,
+    dockDragging: false,
+    lastTool: null,
+    lastDocName: '',
+    docResetTimer: 0,
+    forceTopUntil: 0,
+    clearConfirmTimer: 0,
+  };
+
+  const DOCK_ITEM_COUNT = 4;
+  function dockItemWidth() {
+    if (!ui.dockMain) return 0;
+    return (ui.dockMain.clientWidth - 16) / DOCK_ITEM_COUNT;
+  }
+  function setDockIndicator(index, animate = true) {
+    if (!ui.indWrap) return;
+    const width = dockItemWidth();
+    if (width <= 0) return;
+    ui.indWrap.style.transition = animate
+      ? 'transform 0.45s cubic-bezier(0.34,1.56,0.64,1)'
+      : 'none';
+    ui.indWrap.style.transform = `translateX(${index * width}px)`;
+  }
+
+  function showToast(text, ms = 2200) {
+    if (!ui.toast) return;
+    layoutFloats();
+    clearTimeout(state.toastTimer);
+    ui.toast.textContent = text;
+    ui.toast.classList.add('show');
+    state.toastTimer = window.setTimeout(() => ui.toast.classList.remove('show'), ms);
+  }
+
+  /** 让浮层跟随新 UI 顶部 Dock，避免固定 top 导致错位 */
+  function layoutFloats() {
+    const topArea = document.querySelector('.top-area');
+    if (!topArea) return;
+    const rect = topArea.getBoundingClientRect();
+    const below = rect.bottom + 10;
+    [ui.jumpPanel, ui.searchPanel].forEach((panel) => {
+      if (panel) panel.style.top = `${below}px`;
+    });
+    if (ui.topMoreMenu) ui.topMoreMenu.style.top = `${rect.bottom + 8}px`;
+    if (ui.toast) ui.toast.style.top = `${rect.bottom + 14}px`;
+    if (ui.viewMenu?.classList.contains('open')) positionViewMenu();
+  }
+
+  function positionViewMenu() {
+    if (!ui.viewMenu || !ui.btnView) return;
+    const rect = ui.btnView.getBoundingClientRect();
+    const width = ui.viewMenu.offsetWidth || 172;
+    ui.viewMenu.style.top = `${rect.bottom + 8}px`;
+    ui.viewMenu.style.left = `${Math.max(8, Math.min(window.innerWidth - 12 - width, rect.left))}px`;
+    ui.viewMenu.style.right = 'auto';
+  }
+
+  function openViewMenu() {
+    closePanels();
+    ui.viewMenu?.classList.add('open');
+    ui.btnView?.classList.add('on');
+    requestAnimationFrame(() => positionViewMenu());
+  }
+
+  function closeViewMenu() {
+    ui.viewMenu?.classList.remove('open');
+    ui.btnView?.classList.remove('on');
+  }
+
+  /* ---------------- 旧桥状态 → 新 UI 状态同步 ---------------- */
+  function syncUiState() {
+    if (state.syncing) return;
+    state.syncing = true;
+    try {
+      if (!state.initialScrollDone && app.viewer.pageCount > 0) {
+        state.initialScrollDone = true;
+        const scroller = document.getElementById('viewer');
+        if (scroller) scroller.scrollTop = 0;
+      }
+      // 新文档打开后的几秒内，等 viewer 完成异步 relayout 再压回顶部；
+      // 只在第 1 页时生效，用户一旦滚到其他页就不再干预。
+      if (state.forceTopUntil && performance.now() < state.forceTopUntil && app.viewer.currentPage <= 1) {
+        const scroller = document.getElementById('viewer');
+        if (scroller && scroller.scrollTop !== 0) scroller.scrollTop = 0;
+      }
+      const current = Number(legacyEl('page-current')?.textContent) || app.viewer.currentPage || 1;
+      const total = Number(legacyEl('page-total')?.textContent) || app.viewer.pageCount || 0;
+      if (total !== state.lastTotal) {
+        state.lastTotal = total;
+        state.tocLoaded = false;
+      }
+      if (ui.pageTxt && ui.pageTxt.textContent !== `${current} / ${total || '-'}`) {
+        ui.pageTxt.textContent = `${current} / ${total || '-'}`;
+      }
+      $$('#tocDrawer .toc-row[data-page]').forEach((row) => {
+        row.classList.toggle('on', Number(row.dataset.page) === current);
+      });
+
+      const zoom = (legacyEl('zoom-label')?.textContent || `${app.viewer.zoomPercent}%`).trim();
+      if (ui.zoomTxt) ui.zoomTxt.textContent = zoom;
+      if (ui.menuZoomVal) ui.menuZoomVal.textContent = zoom;
+
+      const annotating = body.classList.contains('mode-annotate');
+      body.classList.toggle('annotating', annotating);
+      body.classList.toggle('browse-mode', !annotating);
+      ui.btnAnnot?.classList.toggle('on', annotating);
+      if (ui.annotLong) ui.annotLong.textContent = annotating ? '退出批注' : '批注模式';
+      if (ui.annotShort) ui.annotShort.textContent = annotating ? '退出' : '批注';
+
+      const activeTool = app.annotator?.activeTool || 'pen';
+      if (state.lastTool !== activeTool) {
+        state.lastTool = activeTool;
+        if (ui.panel?.classList.contains('open')) closeToolPanel();
+      }
+      const toolIndex = { hand: 0, pen: 1, highlighter: 2, eraser: 3 }[activeTool] ?? 1;
+      ui.dockItems.forEach((item, index) => {
+        item.classList.toggle('selected', index === toolIndex);
+        item.classList.remove('active');
+      });
+      if (!state.dockDragging) setDockIndicator(toolIndex, true);
+
+      const dirty = (legacyEl('export-btn')?.textContent || '').includes('*');
+      ui.btnSave?.classList.toggle('has-unsaved', dirty);
+      document.querySelector('#topMoreMenu .m-item[data-act="save"]')?.classList.toggle('has-unsaved', dirty);
+      document.querySelector('#topMoreMenu .m-item[data-act="saveas"]')?.classList.toggle('has-unsaved', dirty);
+      if (ui.btnSave) ui.btnSave.title = dirty ? '保存当前文档（有未存修改）' : '保存当前文档';
+      if (ui.bottomActs[0]) ui.bottomActs[0].disabled = !app.annotator?.canUndo;
+      if (ui.bottomActs[1]) ui.bottomActs[1].disabled = !app.annotator?.canRedo;
+      if (ui.moreItems[2]) ui.moreItems[2].disabled = !app.annotator?.canUndo;
+      if (ui.moreItems[3]) ui.moreItems[3].disabled = !app.annotator?.canRedo;
+
+      // 批注模式禁止文本搜索
+      const searchTrigger = document.querySelector('.flat[data-p="search"]');
+      if (searchTrigger) {
+        searchTrigger.disabled = annotating;
+        searchTrigger.classList.toggle('is-disabled', annotating);
+      }
+      const searchMore = document.querySelector('#topMoreMenu .m-item[data-act="search"]');
+      if (searchMore) {
+        searchMore.disabled = annotating;
+        searchMore.classList.toggle('is-disabled', annotating);
+      }
+      if (annotating && ui.searchPanel?.classList.contains('open')) {
+        ui.searchPanel.classList.remove('open');
+      }
+      if (ui.btnSearchGo) {
+        ui.btnSearchGo.disabled = annotating;
+        if (ui.searchInput) ui.searchInput.disabled = annotating;
+      }
+      syncViewLayout();
+
+      const status = legacyEl('status')?.textContent || '';
+      if (status && status !== state.lastStatus) {
+        state.lastStatus = status;
+        if (!/^共\s*\d+\s*页$/.test(status) && !status.includes('加载中')) {
+          showToast(status);
+        }
+      }
+    } finally {
+      state.syncing = false;
+    }
+  }
+
+  function observeLegacy() {
+    if (!legacy) return;
+    const observer = new MutationObserver(() => requestAnimationFrame(syncUiState));
+    observer.observe(legacy, {
+      subtree: true,
+      attributes: true,
+      attributeFilter: ['class', 'disabled', 'hidden'],
+      characterData: true,
+      childList: true,
+    });
+  }
+
+  /* ---------------- 顶部 Dock ---------------- */
+  safeOn(ui.btnOpen, 'click', () => clickLegacy('open-btn'));
+  safeOn(ui.btnAnnot, 'click', () => clickLegacy('annotate-btn'));
+  safeOn(ui.btnPrev, 'click', () => app.viewer.goToPage(app.viewer.currentPage - 1));
+  safeOn(ui.btnNext, 'click', () => app.viewer.goToPage(app.viewer.currentPage + 1));
+  safeOn(ui.btnPageNum, 'click', openJumpPanel);
+  safeOn(ui.btnView, 'click', (event) => {
+    event.stopPropagation();
+    const willOpen = !ui.viewMenu?.classList.contains('open');
+    if (willOpen) openViewMenu();
+    else closeViewMenu();
+  });
+  safeOn(ui.btnZoomOut, 'click', () => app.viewer.zoomOut());
+  safeOn(ui.btnZoomIn, 'click', () => app.viewer.zoomIn());
+  safeOn(ui.btnZoomVal, 'click', () => app.viewer.setZoomPercent?.(100));
+  safeOn(ui.btnRotate, 'click', () => app.viewer.rotateClockwise());
+  safeOn(ui.btnSave, 'click', () => app.exportPdf?.());
+  safeOn(ui.btnSaveAs, 'click', () => {
+    if (typeof app.savePdfAs === 'function') void app.savePdfAs();
+    else clickLegacy('export-btn');
+  });
+  safeOn(ui.btnMore, 'click', (event) => {
+    event.stopPropagation();
+    const willOpen = !ui.topMoreMenu?.classList.contains('open');
+    ui.topMoreMenu?.classList.toggle('open', willOpen);
+    ui.btnMore?.classList.toggle('on', willOpen);
+    if (willOpen) layoutFloats();
+  });
+  safeOn(ui.btnToc, 'click', () => openToc());
+
+  $$('#viewMenu .v-item').forEach((item) => {
+    safeOn(item, 'click', async () => {
+      const mode = item.dataset.mode;
+      if (mode === 'height') await app.viewer.fitHeight();
+      else await app.viewer.fitWidth();
+      const label = mode === 'height' ? '适应高度' : '适应宽度';
+      if (ui.viewTxt) ui.viewTxt.textContent = label;
+      if (ui.menuViewMode) ui.menuViewMode.textContent = label;
+      ui.btnView?.classList.toggle('mode-h', mode === 'height');
+      $$('#viewMenu .v-item').forEach((el) => el.classList.toggle('on', el === item));
+      ui.viewMenu?.classList.remove('open');
+      ui.btnView?.classList.remove('on');
+      showToast(label);
+    });
+  });
+
+  /* 视图菜单里的布局选择：单页 / 双页 / 横向 */
+  function setupLayoutMenuItems() {
+    if (!ui.viewMenu || ui.viewMenu.querySelector('[data-layout]')) return;
+    const heightItem = ui.viewMenu.querySelector('[data-mode="height"]');
+    if (!heightItem) return;
+    const separator = document.createElement('div');
+    separator.className = 'v-sep';
+    heightItem.after(separator);
+
+    const layouts = [
+      { id: 'single', label: '单页', icon: '<rect x="7" y="4" width="10" height="16" rx="1.5"/>' },
+      { id: 'double', label: '双页', icon: '<rect x="3" y="5" width="7.5" height="14" rx="1.2"/><rect x="13.5" y="5" width="7.5" height="14" rx="1.2"/>' },
+      { id: 'horizontal', label: '横向', icon: '<rect x="3" y="7" width="8" height="10" rx="1.2"/><rect x="13" y="7" width="8" height="10" rx="1.2"/>' },
+    ];
+    let anchor = separator;
+    for (const layout of layouts) {
+      const button = document.createElement('button');
+      button.type = 'button';
+      button.className = 'v-item';
+      button.dataset.layout = layout.id;
+      button.innerHTML = `
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">${layout.icon}</svg>
+        <span>${layout.label}</span>
+        <svg class="v-check" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"/></svg>`;
+      button.addEventListener('click', async () => {
+        await app.viewer.setLayout(layout.id);
+        syncViewLayout();
+        closeViewMenu();
+        showToast(`${layout.label}视图`);
+      });
+      anchor.after(button);
+      anchor = button;
+    }
+    syncViewLayout();
+  }
+
+  function syncViewLayout() {
+    if (!ui.viewMenu) return;
+    const layout = app.viewer.layout;
+    $$('#viewMenu .v-item[data-layout]').forEach((item) => {
+      item.classList.toggle('on', item.dataset.layout === layout);
+    });
+  }
+  setupLayoutMenuItems();
+
+  function runTopMore(action) {
+    // 切换颜色模式时保持更多菜单打开，方便连续切换
+    if (action !== 'theme') {
+      ui.topMoreMenu?.classList.remove('open');
+      ui.btnMore?.classList.remove('on');
+    }
+    switch (action) {
+      case 'toc': openToc(); break;
+      case 'save': void app.exportPdf?.(); break;
+      case 'saveas': void app.savePdfAs?.(); break;
+      case 'jump': openJumpPanel(); break;
+      case 'search': openSearchPanel(); break;
+      case 'zoomin': app.viewer.zoomIn(); break;
+      case 'zoomout': app.viewer.zoomOut(); break;
+      case 'zoomval': app.viewer.setZoomPercent?.(100); break;
+      case 'rotate': app.viewer.rotateClockwise(); break;
+      case 'viewmode': openViewMenu(); break;
+      case 'theme': cycleTheme(); break;
+      default: break;
+    }
+  }
+  $$('#topMoreMenu .m-item').forEach((item) => {
+    safeOn(item, 'click', () => runTopMore(item.dataset.act));
+  });
+
+  /* ---------------- 面板通用 ---------------- */
+  function closePanels() {
+    ui.jumpPanel?.classList.remove('open');
+    $$('.flat[data-p]').forEach((b) => b.classList.remove('on'));
+    ui.btnToc?.classList.remove('on');
+    ui.btnMore?.classList.remove('on');
+    ui.searchPanel?.classList.remove('open');
+    ui.topMoreMenu?.classList.remove('open');
+    ui.viewMenu?.classList.remove('open');
+    ui.btnView?.classList.remove('on');
+    ui.panel?.classList.remove('open');
+    ui.dockItems.forEach((item) => item.classList.remove('expanded'));
+    closeToc();
+  }
+
+  function openJumpPanel() {
+    closePanels();
+    layoutFloats();
+    if (ui.jumpInput) {
+      ui.jumpInput.value = String(app.viewer.currentPage || 1);
+      ui.jumpInput.placeholder = `页码 1 - ${app.viewer.pageCount || 1}`;
+    }
+    ui.jumpPanel?.classList.add('open');
+    document.querySelector('.flat[data-p="jump"]')?.classList.add('on');
+    ui.jumpInput?.focus();
+  }
+
+  function openSearchPanel() {
+    if (document.body.classList.contains('mode-annotate')) {
+      showToast('批注模式禁用文本搜索');
+      return;
+    }
+    closePanels();
+    layoutFloats();
+    ui.searchPanel?.classList.add('open');
+    document.querySelector('.flat[data-p="search"]')?.classList.add('on');
+    ui.searchInput?.focus();
+  }
+
+  $$('.flat[data-p]').forEach((button) => {
+    safeOn(button, 'click', () => {
+      if (button.dataset.p === 'jump') openJumpPanel();
+      else if (button.dataset.p === 'search') openSearchPanel();
+    });
+  });
+  $$('.panel .p-close').forEach((button) => {
+    safeOn(button, 'click', (event) => {
+      event.stopPropagation();
+      const panel = button.closest('.panel');
+      if (!panel) return;
+      panel.classList.remove('open');
+      if (panel === ui.jumpPanel) document.querySelector('.flat[data-p="jump"]')?.classList.remove('on');
+      if (panel === ui.searchPanel) document.querySelector('.flat[data-p="search"]')?.classList.remove('on');
+    });
+  });
+
+  safeOn(ui.btnJumpGo, 'click', () => {
+    const page = Number.parseInt(ui.jumpInput?.value, 10);
+    if (!Number.isFinite(page)) return;
+    app.viewer.goToPage(page);
+    ui.jumpPanel?.classList.remove('open');
+  });
+  safeOn(ui.jumpInput, 'keydown', (event) => {
+    if (event.key === 'Enter') ui.btnJumpGo?.click();
+  });
+
+  /* ---------------- 搜索 ---------------- */
+  async function updateSearchInfo() {
+    const search = app.search;
+    if (!search) return;
+    const count = search.count || 0;
+    const current = search.currentIndex >= 0 ? search.currentIndex + 1 : 0;
+    if (ui.hitInfo) ui.hitInfo.textContent = `${current} / ${count}`;
+  }
+  safeOn(ui.btnSearchGo, 'click', async () => {
+    if (document.body.classList.contains('mode-annotate')) {
+      showToast('批注模式禁用文本搜索');
+      return;
+    }
+    const query = (ui.searchInput?.value || '').trim();
+    if (!app.search) return;
+    await app.search.search(query, state.searchCase);
+    await updateSearchInfo();
+  });
+  safeOn(ui.searchInput, 'keydown', (event) => {
+    if (event.key === 'Enter') ui.btnSearchGo?.click();
+  });
+  safeOn(ui.swCase, 'click', () => {
+    state.searchCase = !state.searchCase;
+    ui.swCase?.classList.toggle('on', state.searchCase);
+  });
+  safeOn(ui.btnPrevHit, 'click', async () => {
+    await app.search?.prev();
+    await updateSearchInfo();
+  });
+  safeOn(ui.btnNextHit, 'click', async () => {
+    await app.search?.next();
+    await updateSearchInfo();
+  });
+
+  /* ---------------- 主题 ---------------- */
+  const THEME_KEY = 'mtui-theme';
+  let themeMode = 'system';
+  try { themeMode = localStorage.getItem(THEME_KEY) || 'system'; } catch { /* ignore */ }
+  const themeVal = $('#themeVal');
+  const mql = window.matchMedia('(prefers-color-scheme: dark)');
+  function applyTheme() {
+    const resolved = themeMode === 'system' ? (mql.matches ? 'dark' : 'light') : themeMode;
+    document.documentElement.setAttribute('data-theme', resolved);
+    if (themeVal) themeVal.textContent = themeMode === 'system' ? '系统' : themeMode === 'dark' ? '深色' : '浅色';
+  }
+  function cycleTheme() {
+    themeMode = themeMode === 'system' ? 'light' : themeMode === 'light' ? 'dark' : 'system';
+    try { localStorage.setItem(THEME_KEY, themeMode); } catch { /* ignore */ }
+    applyTheme();
+    showToast(`外观：${themeVal?.textContent || ''}`);
+  }
+  mql.addEventListener?.('change', () => { if (themeMode === 'system') applyTheme(); });
+  applyTheme();
+
+  /* ---------------- 目录 ---------------- */
+  function buildTocNode(items, depth = 0) {
+    const fragment = document.createDocumentFragment();
+    for (const item of items) {
+      const group = document.createElement('div');
+      group.className = 'toc-group';
+      const row = document.createElement('div');
+      row.className = 'toc-chapter-row';
+      const hasChildren = !!item.items?.length;
+      if (hasChildren) {
+        const caret = document.createElement('button');
+        caret.className = 'toc-caret-btn';
+        caret.type = 'button';
+        caret.title = '展开 / 折叠';
+        caret.innerHTML = '<svg class="toc-caret" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><polyline points="9 18 15 12 9 6"></polyline></svg>';
+        caret.addEventListener('click', (event) => {
+          event.stopPropagation();
+          const open = group.classList.toggle('open');
+          caret.classList.toggle('open', open);
+        });
+        row.appendChild(caret);
+      } else {
+        const spacer = document.createElement('span');
+        spacer.className = 'toc-caret-btn';
+        spacer.style.visibility = 'hidden';
+        row.appendChild(spacer);
+      }
+      const button = document.createElement('button');
+      button.type = 'button';
+      button.className = `toc-row ${hasChildren ? 'toc-parent' : 'toc-leaf'}`;
+      if (item.pageIndex != null) button.dataset.page = String(item.pageIndex + 1);
+      const name = document.createElement('span');
+      name.className = 'toc-name';
+      name.textContent = item.title;
+      button.appendChild(name);
+      if (item.pageIndex != null) {
+        button.addEventListener('click', () => {
+          app.viewer.goToPage(item.pageIndex + 1);
+          closeToc();
+        });
+      }
+      row.appendChild(button);
+      group.appendChild(row);
+      if (hasChildren) {
+        const sub = document.createElement('div');
+        sub.className = 'toc-sub';
+        const inner = document.createElement('div');
+        inner.className = 'toc-sub-in';
+        inner.appendChild(buildTocNode(item.items, depth + 1));
+        sub.appendChild(inner);
+        group.appendChild(sub);
+        group.classList.add('open');
+        group.querySelector('.toc-caret-btn')?.classList.add('open');
+      }
+      fragment.appendChild(group);
+    }
+    return fragment;
+  }
+
+  async function loadToc() {
+    if (!ui.tocBody) return;
+    ui.tocBody.replaceChildren();
+    const loading = document.createElement('p');
+    loading.className = 'hint';
+    loading.textContent = '加载中…';
+    ui.tocBody.appendChild(loading);
+    try {
+      const outline = await app.engine.getOutline();
+      state.outline = outline || [];
+      ui.tocBody.replaceChildren();
+      if (!state.outline.length) {
+        const empty = document.createElement('p');
+        empty.className = 'hint';
+        empty.textContent = '此 PDF 没有目录';
+        ui.tocBody.appendChild(empty);
+      } else {
+        ui.tocBody.appendChild(buildTocNode(state.outline));
+      }
+      state.tocLoaded = true;
+    } catch (error) {
+      console.error('[ui] 目录读取失败', error);
+      ui.tocBody.textContent = '目录读取失败';
+    }
+  }
+
+  async function openToc() {
+    closePanels();
+    ui.tocDrawer?.classList.add('open');
+    ui.tocScrim?.classList.add('show');
+    ui.btnToc?.classList.add('on');
+    if (!state.tocLoaded) await loadToc();
+  }
+  function closeToc() {
+    ui.tocDrawer?.classList.remove('open');
+    ui.tocScrim?.classList.remove('show');
+    ui.btnToc?.classList.remove('on');
+  }
+  safeOn(ui.tocScrim, 'click', closeToc);
+  safeOn($('#tocClose'), 'click', closeToc);
+  safeOn($('#tocExpandAll'), 'click', () => {
+    $$('#tocDrawer .toc-group').forEach((group) => {
+      group.classList.add('open');
+      group.querySelector('.toc-caret-btn')?.classList.add('open');
+    });
+  });
+  safeOn($('#tocCollapseAll'), 'click', () => {
+    $$('#tocDrawer .toc-group').forEach((group) => {
+      group.classList.remove('open');
+      group.querySelector('.toc-caret-btn')?.classList.remove('open');
+    });
+  });
+
+  /* ---------------- 底部批注工具栏 ---------------- */
+  const PANEL_TITLES = ['多指操作', '笔设置', '荧光笔设置', '擦除设置'];
+  const TOOL_BY_INDEX = ['hand', 'pen', 'highlighter', 'eraser'];
+
+  function toolState() {
+    return app.annotator.getToolState();
+  }
+
+  function closeToolPanel() {
+    state.resetClearConfirm?.();
+    ui.panel?.classList.remove('open');
+    ui.dockItems.forEach((item) => item.classList.remove('expanded'));
+    state.panelTool = -1;
+  }
+
+  /** 工具选择：只有再次点击“已选中”的工具，才展开/收起二级菜单 */
+  function selectDockTool(index, allowToggle = false) {
+    const selectedIndex = ui.dockItems.findIndex((item) => item.classList.contains('selected'));
+    if (allowToggle && selectedIndex === index) {
+      openToolPanel(index);
+      return;
+    }
+    const tool = TOOL_BY_INDEX[index];
+    state.lastTool = tool;
+    app.annotator.setTool(tool);
+    closeToolPanel();
+    ui.dockItems.forEach((item, i) => item.classList.toggle('selected', i === index));
+    setDockIndicator(index, true);
+  }
+
+  function openToolPanel(index) {
+    state.resetClearConfirm?.();
+    if (state.panelTool === index && ui.panel?.classList.contains('open')) {
+      ui.panel.classList.remove('open');
+      ui.dockItems.forEach((item) => item.classList.remove('expanded'));
+      return;
+    }
+    state.panelTool = index;
+    const tool = TOOL_BY_INDEX[index];
+    state.lastTool = tool;
+    app.annotator.setTool(tool);
+    closePanels();
+    if (ui.pTitle) ui.pTitle.textContent = PANEL_TITLES[index];
+    $$('#panel .p-body').forEach((el) => el.classList.toggle('show', Number(el.dataset.p) === index));
+    ui.panel?.classList.add('open');
+    ui.dockItems.forEach((item, i) => item.classList.toggle('expanded', i === index));
+    syncPanelValues();
+  }
+
+  /* 底栏主 Dock：按下即选中 + 弹性拖拽 + 松手回弹，1:1 移植原 UI 的 pointer 状态机 */
+  if (ui.dockMain) {
+    const dock = ui.dockMain;
+    let drag = null;
+    let activeTimer = 0;
+    let draggingTimer = 0;
+
+    function selectByIndex(index) {
+      const tool = TOOL_BY_INDEX[index];
+      state.lastTool = tool;
+      app.annotator.setTool(tool);
+      ui.dockItems.forEach((item, i) => item.classList.toggle('selected', i === index));
+    }
+
+    dock.addEventListener('pointerdown', (event) => {
+      if (event.pointerType === 'mouse' && event.button !== 0) return;
+      const width = dockItemWidth();
+      if (width <= 0) return;
+      const rect = dock.getBoundingClientRect();
+      // 优先用实际命中的 item，避免 padding / 1px 边框 / 缩放导致手指边界左移
+      const targetItem = event.target instanceof Element ? event.target.closest('.item') : null;
+      const directIdx = targetItem ? ui.dockItems.indexOf(targetItem) : -1;
+      let downIdx = directIdx;
+      if (downIdx < 0) {
+        downIdx = Math.floor((event.clientX - rect.left - 8) / width);
+      }
+      downIdx = Math.max(0, Math.min(3, downIdx));
+      const selectedIdx = ui.dockItems.findIndex((item) => item.classList.contains('selected'));
+      drag = {
+        startX: event.clientX,
+        startedAt: performance.now(),
+        moved: false,
+        downIdx,
+        wasSelectedBefore: selectedIdx === downIdx,
+        currentX: downIdx * width,
+        pointerId: event.pointerId,
+      };
+      // 原 UI：按下的瞬间就选中，指示器弹性滑到该项
+      if (selectedIdx !== downIdx) {
+        closeToolPanel();
+        selectByIndex(downIdx);
+      }
+      setDockIndicator(downIdx, true);
+      drag.currentX = downIdx * width;
+      clearTimeout(activeTimer);
+      clearTimeout(draggingTimer);
+      dock.classList.add('active');
+      state.dockDragging = true;
+      try { dock.setPointerCapture(event.pointerId); } catch { /* ignore */ }
+    });
+
+    dock.addEventListener('pointermove', (event) => {
+      if (!drag) return;
+      if (Math.abs(event.clientX - drag.startX) > 2) {
+        if (!drag.moved) {
+          drag.moved = true;
+          dock.classList.add('dragging');
+        }
+        const width = dockItemWidth();
+        const rect = dock.getBoundingClientRect();
+        let target = event.clientX - rect.left - 8 - width / 2;
+        const minX = 0;
+        const maxX = 3 * width;
+        if (target < minX) target = minX - Math.pow(minX - target, 0.8);
+        if (target > maxX) target = maxX + Math.pow(target - maxX, 0.8);
+        drag.currentX = target;
+        ui.indWrap.style.transition = 'transform 0.1s linear';
+        ui.indWrap.style.transform = `translateX(${target}px)`;
+      }
+    });
+
+    const finishDockDrag = (event) => {
+      if (!drag) return;
+      const width = dockItemWidth();
+      const moved = drag.moved;
+      const downIdx = drag.downIdx;
+      const wasSelectedBefore = drag.wasSelectedBefore;
+      const heldMs = performance.now() - drag.startedAt;
+      let idx = Math.round((drag.currentX ?? 0) / Math.max(1, width));
+      idx = Math.max(0, Math.min(3, idx));
+      drag = null;
+      state.dockDragging = false;
+      // 轻点时按压动画至少完整播放 280ms，避免“胶囊还没放大就恢复”
+      clearTimeout(activeTimer);
+      activeTimer = window.setTimeout(() => {
+        dock.classList.remove('active');
+      }, Math.max(0, 280 - heldMs));
+      clearTimeout(draggingTimer);
+      draggingTimer = window.setTimeout(() => dock.classList.remove('dragging'), 100);
+      try { dock.releasePointerCapture(event.pointerId); } catch { /* ignore */ }
+      const selectedIdx = ui.dockItems.findIndex((item) => item.classList.contains('selected'));
+      if (selectedIdx !== idx) {
+        closeToolPanel();
+        selectByIndex(idx);
+      }
+      setDockIndicator(idx, true);
+      // 原 UI 的二次点击展开：只有按下和松开都在同一项、且按下前就是选中项，才切换面板
+      if (!moved && idx === downIdx && wasSelectedBefore) {
+        openToolPanel(idx);
+      } else if (moved && ui.panel?.classList.contains('open')) {
+        closeToolPanel();
+      }
+    };
+    dock.addEventListener('pointerup', finishDockDrag);
+    dock.addEventListener('pointercancel', (event) => {
+      if (!drag) return;
+      const heldMs = performance.now() - drag.startedAt;
+      drag = null;
+      state.dockDragging = false;
+      clearTimeout(activeTimer);
+      activeTimer = window.setTimeout(() => dock.classList.remove('active'), Math.max(0, 280 - heldMs));
+      clearTimeout(draggingTimer);
+      draggingTimer = window.setTimeout(() => dock.classList.remove('dragging'), 100);
+      try { dock.releasePointerCapture(event.pointerId); } catch { /* ignore */ }
+      setDockIndicator(Math.max(0, ui.dockItems.findIndex((item) => item.classList.contains('selected'))), true);
+    });
+    dock.addEventListener('contextmenu', (event) => event.preventDefault());
+    dock.addEventListener('dragstart', (event) => event.preventDefault());
+    window.addEventListener('resize', () => {
+      if (!state.dockDragging) {
+        setDockIndicator(Math.max(0, ui.dockItems.findIndex((item) => item.classList.contains('selected'))), false);
+      }
+    });
+  }
+
+  /* 键盘/辅助访问：与指针点击一样，选中后再按一次才展开二级菜单 */
+  ui.dockItems.forEach((item, index) => {
+    item.addEventListener('click', (event) => {
+      if (event.detail === 0) selectDockTool(index, true);
+    });
+  });
+
+  safeOn(ui.moreBtn, 'click', (event) => {
+    event.stopPropagation();
+    const willOpen = !ui.moreMenu?.classList.contains('open');
+    ui.moreMenu?.classList.toggle('open', willOpen);
+    ui.moreBtn?.classList.toggle('on', willOpen);
+  });
+  ui.moreItems.forEach((item, index) => {
+    safeOn(item, 'click', () => {
+      ui.moreMenu?.classList.remove('open');
+      ui.moreBtn?.classList.remove('on');
+      if (index === 0) clickLegacy('insert-blank-btn');
+      else if (index === 1) clickLegacy('delete-page-btn');
+      else if (index === 2) app.annotator.undo();
+      else if (index === 3) app.annotator.redo();
+    });
+  });
+  // 底部左右两组 act：0/1 撤销重做，2/3 添加/删除页
+  ui.bottomActs.forEach((button, index) => {
+    safeOn(button, 'click', () => {
+      if (index === 0) app.annotator.undo();
+      else if (index === 1) app.annotator.redo();
+      else if (index === 2) clickLegacy('insert-blank-btn');
+      else if (index === 3) clickLegacy('delete-page-btn');
+    });
+  });
+
+  /* ---------------- 设置面板控制 ---------------- */
+  const swatchContainers = $$('#panel .swatches');
+  function buildSwatches() {
+    swatchContainers.forEach((box) => {
+      box.replaceChildren();
+      const panelIndex = Number(box.closest('.p-body')?.dataset.p);
+      const tool = TOOL_BY_INDEX[panelIndex];
+      const palette = tool === 'highlighter'
+        ? (app.config?.colors?.highlighter || [])
+        : (app.config?.colors?.pen || []);
+      if (!palette.length) return;
+      palette.forEach((color) => {
+        const swatch = document.createElement('button');
+        swatch.type = 'button';
+        swatch.className = 'sw';
+        swatch.dataset.color = color;
+        swatch.style.background = color;
+        swatch.addEventListener('click', () => {
+          app.annotator.updateToolSetting(tool, 'color', color);
+          syncPanelValues();
+        });
+        box.appendChild(swatch);
+      });
+    });
+  }
+
+  const rangeBindings = [
+    { panel: 1, selector: 'input[type=range]', key: 'width', digits: 1 },
+    { panel: 2, selector: 'input[type=range]', key: 'width', digits: 1 },
+    { panel: 2, selector: 'input[type=range][data-dec="2"]', key: 'opacity', digits: 2 },
+    { panel: 3, selector: 'input[type=range]', key: 'radius', digits: 0 },
+  ];
+
+  function bindRange(panelIndex, input, key, digits) {
+    if (!input) return;
+    const tool = TOOL_BY_INDEX[panelIndex];
+    input.addEventListener('input', () => {
+      app.annotator.updateToolSetting(tool, key, Number(input.value));
+      const out = input.closest('.row')?.querySelector('.val');
+      if (out) out.textContent = Number(input.value).toFixed(digits);
+    });
+  }
+
+  function configureRange(input, limits, digits) {
+    if (!input || !limits) return;
+    input.min = String(limits.min);
+    input.max = String(limits.max);
+    input.step = String(limits.step);
+    const out = input.closest('.row')?.querySelector('.val');
+    if (out) out.textContent = Number(input.value || 0).toFixed(digits);
+  }
+
+  const segmentedGroups = $$('#panel .seg');
+  function layoutSegmentIndicator(seg, animate = true) {
+    const indicator = seg.querySelector('.seg-ind');
+    if (!indicator) return;
+    const buttons = [...seg.querySelectorAll('button')];
+    const index = Math.max(0, buttons.findIndex((button) => button.classList.contains('on')));
+    const width = (seg.clientWidth - 4) / Math.max(1, buttons.length);
+    if (width <= 0) return;
+    indicator.style.width = `${width}px`;
+    if (animate) {
+      indicator.style.transform = `translateX(${index * width}px)`;
+    } else {
+      indicator.style.transition = 'none';
+      indicator.style.transform = `translateX(${index * width}px)`;
+      void indicator.offsetWidth;
+      indicator.style.transition = '';
+    }
+  }
+
+  function setupSegmentIndicators() {
+    segmentedGroups.forEach((seg) => {
+      const indicator = document.createElement('div');
+      indicator.className = 'seg-ind';
+      seg.insertBefore(indicator, seg.firstChild);
+      seg.addEventListener('click', (event) => {
+        const button = event.target instanceof Element ? event.target.closest('button') : null;
+        if (!button) return;
+        [...seg.querySelectorAll('button')].forEach((item) => item.classList.toggle('on', item === button));
+        layoutSegmentIndicator(seg, true);
+      });
+      layoutSegmentIndicator(seg, false);
+      if (window.ResizeObserver) new ResizeObserver(() => layoutSegmentIndicator(seg, false)).observe(seg);
+    });
+  }
+
+  function setupPanelControls() {
+    const bodyOf = (index) => $(`#panel .p-body[data-p="${index}"]`);
+
+    // 手：多指模式
+    const handSeg = $$('.seg button', bodyOf(0));
+    const multiModes = ['multi-draw', 'zoom-pan', 'pan', 'zoom'];
+    handSeg.forEach((button, index) => {
+      safeOn(button, 'click', () => {
+        app.annotator.updateToolSetting('hand', 'multiTouch', multiModes[index]);
+        syncPanelValues();
+      });
+    });
+
+    // 笔：样式 / 模式 / 箭头
+    const penBody = bodyOf(1);
+    const penSegs = $$('.seg', penBody);
+    const styles = ['solid', 'dashed', 'dashdot'];
+    $$('button', penSegs[0]).forEach((button, index) => {
+      safeOn(button, 'click', () => {
+        app.annotator.updateToolSetting('pen', 'style', styles[index]);
+        syncPanelValues();
+      });
+    });
+    $$('button', penSegs[1]).forEach((button, index) => {
+      safeOn(button, 'click', () => {
+        app.annotator.updateToolSetting('pen', 'mode', index === 0 ? 'free' : 'line');
+        syncPanelValues();
+      });
+    });
+    const penArrow = $('.switch', penBody);
+    safeOn(penArrow, 'click', () => {
+      const current = !!toolState().pen.isArrow;
+      app.annotator.updateToolSetting('pen', 'isArrow', !current);
+      syncPanelValues();
+    });
+    bindRange(1, $('input[type=range]', penBody), 'width', 1);
+
+    // 荧光笔：模式 / 叠放 / 粗细 / 透明度
+    const hiBody = bodyOf(2);
+    const hiSegs = $$('.seg', hiBody);
+    $$('button', hiSegs[0]).forEach((button, index) => {
+      safeOn(button, 'click', () => {
+        app.annotator.updateToolSetting('highlighter', 'mode', index === 0 ? 'free' : 'line');
+        syncPanelValues();
+      });
+    });
+    $$('button', hiSegs[1]).forEach((button, index) => {
+      safeOn(button, 'click', () => {
+        app.annotator.updateToolSetting('highlighter', 'layerOrder', index === 0 ? 'below' : 'above');
+        syncPanelValues();
+      });
+    });
+    const hiRanges = $$('input[type=range]', hiBody);
+    bindRange(2, hiRanges[0], 'width', 1);
+    bindRange(2, hiRanges[1], 'opacity', 2);
+
+    // 擦除：半径 + 清除整页
+    const eraserBody = bodyOf(3);
+    bindRange(3, $('input[type=range]', eraserBody), 'radius', 0);
+    const danger = $('.danger', eraserBody);
+    if (danger) {
+      const idleText = danger.textContent;
+      let armed = false;
+      const reset = () => {
+        armed = false;
+        clearTimeout(state.clearConfirmTimer);
+        danger.classList.remove('confirm');
+        danger.textContent = idleText;
+      };
+      state.resetClearConfirm = reset;
+      safeOn(danger, 'click', () => {
+        if (!armed) {
+          armed = true;
+          danger.classList.add('confirm');
+          danger.textContent = '再次点击清除整页';
+          clearTimeout(state.clearConfirmTimer);
+          state.clearConfirmTimer = window.setTimeout(reset, 2800);
+          showToast('再次点击「清除整页」确认');
+          return;
+        }
+        reset();
+        const page = app.viewer.currentPage;
+        if (app.annotator.clearPage(page)) showToast('已清除本页笔记（可撤销）');
+        else showToast('本页没有可清除的笔记');
+      });
+    }
+  }
+
+  function syncPanelValues() {
+    if (!ui.panel?.classList.contains('open')) return;
+    const toolValues = app.annotator.getToolState();
+    const current = toolValues.active;
+    const index = TOOL_BY_INDEX.indexOf(current);
+    if (index >= 0 && state.panelTool !== index) {
+      state.panelTool = index;
+      if (ui.pTitle) ui.pTitle.textContent = PANEL_TITLES[index];
+      $$('#panel .p-body').forEach((el) => el.classList.toggle('show', Number(el.dataset.p) === index));
+    }
+    const panelIndex = index >= 0 ? index : 1;
+    const bodyOf = (i) => $(`#panel .p-body[data-p="${i}"]`);
+
+    // segmented 选中态
+    const setSeg = (container, labels) => {
+      if (!container) return;
+      const buttons = [...container.querySelectorAll('button')];
+      labels.forEach((active, i) => buttons[i]?.classList.toggle('on', !!active));
+    };
+    setSeg(bodyOf(0)?.querySelector('.seg'), [
+      toolValues.hand.multiTouch === 'multi-draw',
+      toolValues.hand.multiTouch === 'zoom-pan',
+      toolValues.hand.multiTouch === 'pan',
+      toolValues.hand.multiTouch === 'zoom',
+    ]);
+    const penSegs = $$('.seg', bodyOf(1));
+    setSeg(penSegs[0], ['solid', 'dashed', 'dashdot'].map((s) => toolValues.pen.style === s));
+    setSeg(penSegs[1], [toolValues.pen.mode === 'free', toolValues.pen.mode === 'line']);
+    bodyOf(1)?.querySelector('.switch')?.classList.toggle('on', !!toolValues.pen.isArrow);
+    const hiSegs = $$('.seg', bodyOf(2));
+    setSeg(hiSegs[0], [toolValues.highlighter.mode === 'free', toolValues.highlighter.mode === 'line']);
+    setSeg(hiSegs[1], [toolValues.highlighter.layerOrder === 'below', toolValues.highlighter.layerOrder === 'above']);
+
+    // 区间来自 config / annotator limits
+    const limits = app.annotator.getLimits();
+    const widthLimits = app.annotator.getWidthLimits('pen');
+    const hiWidthLimits = app.annotator.getWidthLimits('highlighter');
+    configureRange($('input[type=range]', bodyOf(1)), widthLimits, 1);
+    const hiInputs = $$('input[type=range]', bodyOf(2));
+    configureRange(hiInputs[0], hiWidthLimits, 1);
+    configureRange(hiInputs[1], limits.opacity, 2);
+    configureRange($('input[type=range]', bodyOf(3)), limits.radius, 0);
+    // range 值
+    const setRange = (input, value, digits) => {
+      if (!input) return;
+      if (document.activeElement !== input) input.value = String(value);
+      const out = input.closest('.row')?.querySelector('.val');
+      if (out) out.textContent = Number(value).toFixed(digits);
+    };
+    setRange($('input[type=range]', bodyOf(1)), toolValues.pen.width, 1);
+    const hiRanges = $$('input[type=range]', bodyOf(2));
+    setRange(hiRanges[0], toolValues.highlighter.width, 1);
+    setRange(hiRanges[1], toolValues.highlighter.opacity, 2);
+    setRange($('input[type=range]', bodyOf(3)), toolValues.eraser.radius, 0);
+
+    // 颜色选中态
+    swatchContainers.forEach((box) => {
+      const panelIndex = Number(box.closest('.p-body')?.dataset.p);
+      const tool = TOOL_BY_INDEX[panelIndex];
+      const activeColor = String(toolState()[tool]?.color || '').toLowerCase();
+      $$('.sw', box).forEach((swatch) => {
+        swatch.classList.toggle('on', String(swatch.dataset.color || '').toLowerCase() === activeColor);
+      });
+    });
+    // 当前工具 dock 高亮
+    ui.dockItems.forEach((item, i) => item.classList.toggle('selected', i === panelIndex));
+    segmentedGroups.forEach((seg) => layoutSegmentIndicator(seg, true));
+  }
+
+  buildSwatches();
+  setupPanelControls();
+  setupSegmentIndicators();
+  window.addEventListener('resize', () => segmentedGroups.forEach((seg) => layoutSegmentIndicator(seg, false)));
+
+  /* ---------------- 触感/按压反馈（来自原 UI 的动效细节） ---------------- */
+  function bindPress(el) {
+    el.addEventListener('pointerdown', (event) => {
+      el.classList.add('pressed');
+      try { el.setPointerCapture?.(event.pointerId); } catch { /* ignore */ }
+    });
+    const release = () => window.setTimeout(() => el.classList.remove('pressed'), 100);
+    el.addEventListener('pointerup', release);
+    el.addEventListener('pointercancel', release);
+    el.addEventListener('contextmenu', (event) => event.preventDefault());
+  }
+  $$('.act, .more-btn, .more-item, .flat, .m-item, .v-item').forEach(bindPress);
+
+  /* ---------------- 鼠标 hover 能力检测：触屏设备不产生粘滞 hover ---------------- */
+  window.addEventListener(
+    'pointermove',
+    (event) => {
+      if (event.pointerType === 'mouse') document.documentElement.classList.add('has-mouse');
+    },
+    { passive: true }
+  );
+
+  /* ---------------- 全局关闭浮层 ---------------- */
+  document.addEventListener('pointerdown', (event) => {
+    const target = event.target;
+    if (!(target instanceof Element)) return;
+    if (ui.viewMenu?.classList.contains('open') && !ui.viewMenu.contains(target) && !ui.btnView?.contains(target)) {
+      ui.viewMenu.classList.remove('open');
+      ui.btnView?.classList.remove('on');
+    }
+    if (ui.topMoreMenu?.classList.contains('open') && !ui.topMoreMenu.contains(target) && !ui.btnMore?.contains(target)) {
+      ui.topMoreMenu.classList.remove('open');
+      ui.btnMore?.classList.remove('on');
+    }
+    if (ui.moreMenu?.classList.contains('open') && !ui.moreMenu.contains(target) && !ui.moreBtn?.contains(target)) {
+      ui.moreMenu.classList.remove('open');
+      ui.moreBtn?.classList.remove('on');
+    }
+    if (ui.panel?.classList.contains('open') && !ui.panel.contains(target) && !target.closest('.bottom')) {
+      ui.panel.classList.remove('open');
+    }
+    if (ui.jumpPanel?.classList.contains('open') && !ui.jumpPanel.contains(target) && !target.closest('[data-p="jump"]')) {
+      ui.jumpPanel.classList.remove('open');
+      document.querySelector('.flat[data-p="jump"]')?.classList.remove('on');
+    }
+    if (ui.searchPanel?.classList.contains('open') && !ui.searchPanel.contains(target) && !target.closest('[data-p="search"]')) {
+      ui.searchPanel.classList.remove('open');
+      document.querySelector('.flat[data-p="search"]')?.classList.remove('on');
+    }
+  });
+
+  window.addEventListener('keydown', (event) => {
+    if (event.key === 'Escape') closePanels();
+  });
+
+  /* ---------------- 页面/缩放状态同步 ---------------- */
+  observeLegacy();
+  syncUiState();
+
+  // 新文档打开后重置滚动位置：文档种子换名时，把 PDF 第一页放到顶部工具栏留白下方。
+  state.lastDocName = app.documentStore?.name || '';
+  app.documentStore?.subscribe((_bytes, name) => {
+    if (!name || name === state.lastDocName) return;
+    state.lastDocName = name;
+    state.forceTopUntil = performance.now() + 2600;
+    clearTimeout(state.docResetTimer);
+    const reset = () => {
+      const scroller = document.getElementById('viewer');
+      if (scroller) scroller.scrollTop = 0;
+    };
+    state.docResetTimer = window.setTimeout(reset, 80);
+    window.setTimeout(reset, 320);
+  });
+  const scrollerEl = document.getElementById('viewer');
+  if (scrollerEl) {
+    for (const type of ['wheel', 'touchstart', 'pointerdown']) {
+      scrollerEl.addEventListener(type, () => { state.forceTopUntil = 0; }, { passive: true });
+    }
+  }
+  layoutFloats();
+  window.addEventListener('resize', layoutFloats);
+  setInterval(syncUiState, 500); // 低频兜底：main.js 的异步流程更新隐藏状态
+  // 搜索状态变化时刷新结果计数（main.js 的搜索回调仍会更新隐藏节点，这里主动拉取）
+  const searchTick = setInterval(async () => {
+    if (ui.searchPanel?.classList.contains('open')) await updateSearchInfo();
+  }, 600);
+  window.addEventListener('beforeunload', () => clearInterval(searchTick));
+}
+

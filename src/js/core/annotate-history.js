@@ -1,0 +1,174 @@
+/**
+ * annotate-history.js —— 批注撤销/重做（命令模式，绝不深拷贝整个批注数组）。
+ *
+ * 每个命令只保存“这次改动涉及的对象引用 + 数组下标”：
+ *   - AddStrokeCommand    新增一条笔画（重做时插回原下标）
+ *   - EraseStrokesCommand 一次擦除动作删掉的所有笔画（含原下标，撤销时插回原位）
+ *
+ * 命令本身不碰 Canvas，只调用 Annotator 暴露的原子操作：
+ *   applyAddStroke / applyRemoveStrokes / applyRestoreStrokes
+ * 这些原子操作内部会做「局部重绘」或「增量绘制」，因此撤销/重做不会全量重绘。
+ *
+ * 命令栈有上限（默认 200 步），避免长时间使用后内存无限增长。
+ */
+
+const DEFAULT_LIMIT = 200;
+
+export class AddStrokeCommand {
+  /**
+   * @param {{pageIndex:number, stroke:object, index?:number}} options
+   *   index：笔画在页面数组中的插入下标（默认放到末尾；重做时沿用）
+   */
+  constructor({ pageIndex, stroke, index = null }) {
+    this.pageIndex = pageIndex;
+    this.stroke = stroke;
+    this.index = index;
+  }
+
+  do(annotator) {
+    annotator.applyAddStroke(this.pageIndex, this.stroke, this.index);
+  }
+
+  undo(annotator) {
+    annotator.applyRemoveStrokes(this.pageIndex, [this.stroke.id]);
+  }
+}
+
+export class EraseStrokesCommand {
+  /**
+   * @param {{pageIndex:number, entries:Array<{stroke:object, index:number}>}} options
+   *   entries：被删除的笔画 + 它们在数组里的原始下标（按删除时的实时下标记录）
+   */
+  constructor({ pageIndex, entries }) {
+    this.pageIndex = pageIndex;
+    this.entries = entries;
+  }
+
+  do(annotator) {
+    annotator.applyRemoveStrokes(
+      this.pageIndex,
+      this.entries.map((entry) => entry.stroke.id)
+    );
+  }
+
+  undo(annotator) {
+    annotator.applyRestoreStrokes(this.pageIndex, this.entries);
+  }
+}
+
+export class CommandManager {
+  #annotator;
+  #undoStack = [];
+  #redoStack = [];
+  #limit;
+  #listeners = new Set();
+
+  constructor({ annotator, limit = DEFAULT_LIMIT }) {
+    if (!annotator) throw new Error('CommandManager 需要 annotator');
+    this.#annotator = annotator;
+    this.#limit = Math.max(10, limit);
+  }
+
+  get canUndo() {
+    return this.#undoStack.length > 0;
+  }
+
+  get canRedo() {
+    return this.#redoStack.length > 0;
+  }
+
+  get undoCount() {
+    return this.#undoStack.length;
+  }
+
+  get redoCount() {
+    return this.#redoStack.length;
+  }
+
+  /** 执行并记录一条新命令（会清空重做栈） */
+  execute(command) {
+    command.do(this.#annotator);
+    this.#push(command);
+    return command;
+  }
+
+  /** 记录一条“已经执行过”的命令（例如橡皮擦拖动过程中已实时删除，抬手时补记录） */
+  record(command) {
+    this.#push(command);
+    return command;
+  }
+
+  undo() {
+    const command = this.#undoStack.pop();
+    if (!command) return false;
+    command.undo(this.#annotator);
+    this.#redoStack.push(command);
+    this.#emit();
+    return true;
+  }
+
+  redo() {
+    const command = this.#redoStack.pop();
+    if (!command) return false;
+    command.do(this.#annotator);
+    this.#undoStack.push(command);
+    this.#emit();
+    return true;
+  }
+
+  clear() {
+    this.#undoStack = [];
+    this.#redoStack = [];
+    this.#emit();
+  }
+
+  /** @param {(state:{canUndo:boolean, canRedo:boolean, undoCount:number, redoCount:number}) => void} listener */
+  subscribe(listener) {
+    this.#listeners.add(listener);
+    return () => this.#listeners.delete(listener);
+  }
+
+  /** 阶段八：插入空白页后平移所有命令的页索引（保持撤销/重做指向正确页） */
+  remapPageIndexes(mapper) {
+    for (const command of [...this.#undoStack, ...this.#redoStack]) {
+      if (Number.isInteger(command.pageIndex)) command.pageIndex = mapper(command.pageIndex);
+    }
+  }
+
+  /** 阶段八：删除页后丢弃该页命令，并把后续页命令页号 -1 */
+  removePage(pageIndex) {
+    const filter = (stack) =>
+      stack.filter((command) => {
+        if (!Number.isInteger(command.pageIndex)) return true;
+        if (command.pageIndex === pageIndex) return false;
+        if (command.pageIndex > pageIndex) command.pageIndex -= 1;
+        return true;
+      });
+    this.#undoStack = filter(this.#undoStack);
+    this.#redoStack = filter(this.#redoStack);
+    this.#emit();
+  }
+
+  #push(command) {
+    this.#undoStack.push(command);
+    if (this.#undoStack.length > this.#limit) this.#undoStack.shift();
+    this.#redoStack = [];
+    this.#emit();
+  }
+
+  #emit() {
+    const state = {
+      canUndo: this.canUndo,
+      canRedo: this.canRedo,
+      undoCount: this.undoCount,
+      redoCount: this.redoCount,
+    };
+    for (const listener of this.#listeners) {
+      try {
+        listener(state);
+      } catch {
+        // UI 监听器异常不影响撤销栈
+      }
+    }
+  }
+}
