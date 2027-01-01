@@ -135,6 +135,7 @@ export class AnnotateSelection {
   #menu = null;
   #popover = null;
   #popoverTarget = 'color';
+  #popoverGroup = 'pen';
   #transformMode = null;
   #gesture = null;
   #stylePreview = null;
@@ -618,6 +619,9 @@ export class AnnotateSelection {
       startAngle: Math.atan2(cssY - (box.y + box.height / 2), cssX - (box.x + box.width / 2)),
     };
     this.#syncInteractionBusy();
+    // 原笔画已经被临时隐藏：立刻把覆盖层从“仅描边环”切到“完整笔迹预览”，
+    // 否则拖动/旋转/缩放过程中只会移动一圈空心蓝线。
+    this.#redrawSelectionOverlay();
     layer.capturePointer(event.pointerId);
     this.#hideMenu();
     if (this.#root) this.#root.classList.add('is-dragging');
@@ -1236,6 +1240,8 @@ export class AnnotateSelection {
     const toCss = (x, y) => layer.toCss(x, y);
     ctx.setTransform(pixelWidth / rect.width, 0, 0, pixelHeight / rect.height, -rect.x * (pixelWidth / rect.width), -rect.y * (pixelHeight / rect.height));
     ctx.clearRect(rect.x, rect.y, rect.width, rect.height);
+    ctx.globalCompositeOperation = 'source-over';
+    ctx.globalAlpha = 1;
     const strokes = [...this.#selected].map((stroke) => this.#previewStrokeFor(stroke));
     // 先在覆盖层画一圈加粗蓝色，再用 destination-out 挖掉原线宽的中心，
     // 静置时只留下描边环，原笔迹/荧光笔仍由下方真实图层显示（不会因叠加而变色）。
@@ -1259,7 +1265,12 @@ export class AnnotateSelection {
     const previewing = this.#gesture?.kind === 'transform' || !!this.#stylePreview;
     if (previewing) {
       for (const stroke of strokes) {
-        drawInkStroke(ctx, stroke, { toCss, zoom });
+        // 预览层是透明离屏画布：用 source-over + 原始透明度绘制，
+        // 避免荧光笔的 multiply 在透明底上丢失/变黑。提交后仍由真实渲染管线合成。
+        ctx.save();
+        ctx.globalAlpha = clamp(Number(stroke.opacity ?? 1), 0.05, 1);
+        drawInkStroke(ctx, stroke, { toCss, zoom, plain: true });
+        ctx.restore();
       }
     }
   }
@@ -1420,89 +1431,6 @@ export class AnnotateSelection {
     popover.setAttribute('role', 'dialog');
     popover.setAttribute('aria-label', '批量调整选中笔画样式');
 
-    const head = document.createElement('div');
-    head.className = 'selection-style-head';
-    const title = document.createElement('span');
-    title.textContent = '批量样式';
-    const close = document.createElement('button');
-    close.type = 'button';
-    close.className = 'selection-style-close';
-    close.textContent = '×';
-    close.setAttribute('aria-label', '关闭样式面板');
-    close.addEventListener('click', () => this.#closeStylePopover({ commit: true }));
-    head.append(title, close);
-    popover.appendChild(head);
-
-    for (const group of ['pen', 'highlighter']) {
-      const section = document.createElement('section');
-      section.className = 'selection-style-section';
-      section.dataset.group = group;
-      const heading = document.createElement('div');
-      heading.className = 'selection-style-title';
-      const name = document.createElement('span');
-      name.textContent = group === 'pen' ? '笔迹' : '荧光笔';
-      const count = document.createElement('small');
-      count.dataset.count = group;
-      heading.append(name, count);
-      section.appendChild(heading);
-
-      const colorRow = document.createElement('div');
-      colorRow.className = 'selection-style-row';
-      colorRow.dataset.prop = 'color';
-      colorRow.dataset.group = group;
-      const colorLabel = document.createElement('span');
-      colorLabel.textContent = '颜色';
-      const swatches = document.createElement('div');
-      swatches.className = 'selection-color-swatches';
-      const palette = this.#annotator.getColorPalettes?.()?.[group] || [];
-      for (const color of palette) {
-        const swatch = document.createElement('button');
-        swatch.type = 'button';
-        swatch.className = 'selection-swatch';
-        swatch.dataset.group = group;
-        swatch.dataset.color = color;
-        swatch.style.background = color;
-        swatch.title = color;
-        swatch.setAttribute('aria-label', `${group === 'pen' ? '笔迹' : '荧光笔'}颜色 ${color}`);
-        swatch.addEventListener('click', () => {
-          this.#previewStyleValue(group, 'color', color);
-          this.#commitStylePreview();
-          this.#syncStylePopoverValues();
-        });
-        swatches.appendChild(swatch);
-      }
-      const custom = document.createElement('input');
-      custom.type = 'color';
-      custom.className = 'selection-color-input';
-      custom.dataset.group = group;
-      custom.dataset.prop = 'color';
-      custom.title = '自定义颜色';
-      colorRow.append(colorLabel, swatches, custom);
-      section.appendChild(colorRow);
-
-      for (const prop of ['width', 'opacity']) {
-        const row = document.createElement('label');
-        row.className = 'selection-style-row';
-        row.dataset.prop = prop;
-        row.dataset.group = group;
-        const label = document.createElement('span');
-        label.textContent = prop === 'width' ? '粗细' : '透明度';
-        const input = document.createElement('input');
-        input.type = 'range';
-        input.dataset.group = group;
-        input.dataset.prop = prop;
-        const limits =
-          prop === 'width' ? this.#annotator.getWidthLimits(group) : this.#getOpacityLimits(group);
-        input.min = String(limits.min);
-        input.max = String(limits.max);
-        input.step = String(limits.step);
-        const output = document.createElement('output');
-        output.dataset.output = `${group}:${prop}`;
-        row.append(label, input, output);
-        section.appendChild(row);
-      }
-      popover.appendChild(section);
-    }
     popover.addEventListener('pointerdown', (event) => event.stopPropagation());
     popover.addEventListener('click', (event) => event.stopPropagation());
     popover.addEventListener('input', (event) => {
@@ -1525,15 +1453,150 @@ export class AnnotateSelection {
     this.#popover = popover;
   }
 
+  /** 每种样式使用独立菜单；笔迹/荧光笔通过标签页切换，只显示当前标签页的控件 */
+  #renderStylePopoverContent() {
+    const popover = this.#popover;
+    if (!popover) return;
+    const prop = this.#popoverTarget;
+    const labels = { color: '更改颜色', width: '更改粗细', opacity: '更改透明度' };
+    const group = this.#popoverGroup;
+    popover.dataset.target = prop;
+
+    const head = document.createElement('div');
+    head.className = 'selection-style-head';
+    const title = document.createElement('span');
+    title.textContent = labels[prop] || '批量样式';
+    const close = document.createElement('button');
+    close.type = 'button';
+    close.className = 'selection-style-close';
+    close.textContent = '×';
+    close.setAttribute('aria-label', '关闭样式菜单');
+    close.addEventListener('click', () => this.#closeStylePopover({ commit: true }));
+    head.append(title, close);
+
+    const tabs = document.createElement('div');
+    tabs.className = 'selection-style-tabs';
+    tabs.setAttribute('role', 'tablist');
+    tabs.setAttribute('aria-label', '笔画类型');
+    for (const tabGroup of ['pen', 'highlighter']) {
+      const targets = this.#getGroupTargets(tabGroup);
+      const tab = document.createElement('button');
+      tab.type = 'button';
+      tab.className = `selection-style-tab${tabGroup === group ? ' is-active' : ''}`;
+      tab.dataset.styleTab = tabGroup;
+      tab.setAttribute('role', 'tab');
+      tab.setAttribute('aria-selected', tabGroup === group ? 'true' : 'false');
+      const name = document.createElement('span');
+      name.textContent = tabGroup === 'pen' ? '笔迹' : '荧光笔';
+      const count = document.createElement('span');
+      count.className = 'selection-style-count';
+      count.dataset.tabCount = tabGroup;
+      count.textContent = String(targets.length);
+      tab.append(name, count);
+      tab.addEventListener('click', () => {
+        if (this.#popoverGroup === tabGroup) return;
+        if (this.#stylePreview) this.#commitStylePreview();
+        this.#popoverGroup = tabGroup;
+        this.#renderStylePopoverContent();
+        this.#syncStylePopoverAvailability();
+        this.#syncStylePopoverValues();
+        const anchor = this.#menu?.querySelector(
+          `.selection-menu-item[data-action="${this.#popoverTarget}"]`
+        );
+        if (anchor) this.#layoutStylePopover(anchor);
+      });
+      tabs.appendChild(tab);
+    }
+
+    const content = document.createElement('div');
+    content.className = 'selection-style-content';
+    const targets = this.#getGroupTargets(group);
+    if (!targets.length) {
+      const empty = document.createElement('div');
+      empty.className = 'selection-style-empty';
+      empty.textContent = group === 'pen' ? '当前选区没有普通笔迹' : '当前选区没有荧光笔';
+      content.appendChild(empty);
+    } else if (prop === 'color') {
+      const row = document.createElement('div');
+      row.className = 'selection-style-row selection-style-color-row';
+      const paletteLabel = document.createElement('span');
+      paletteLabel.textContent = '预设';
+      const swatches = document.createElement('div');
+      swatches.className = 'selection-color-swatches';
+      const palette = this.#annotator.getColorPalettes?.()?.[group] || [];
+      for (const color of palette) {
+        const swatch = document.createElement('button');
+        swatch.type = 'button';
+        swatch.className = 'selection-swatch';
+        swatch.dataset.group = group;
+        swatch.dataset.color = color;
+        swatch.style.background = color;
+        swatch.title = color;
+        swatch.setAttribute('aria-label', `${group === 'pen' ? '笔迹' : '荧光笔'}颜色 ${color}`);
+        swatch.addEventListener('click', () => {
+          this.#previewStyleValue(group, 'color', color);
+          this.#commitStylePreview();
+          this.#syncStylePopoverValues();
+        });
+        swatches.appendChild(swatch);
+      }
+      const customRow = document.createElement('label');
+      customRow.className = 'selection-color-custom';
+      const customLabel = document.createElement('span');
+      customLabel.textContent = '自定义';
+      const custom = document.createElement('input');
+      custom.type = 'color';
+      custom.className = 'selection-color-input';
+      custom.dataset.group = group;
+      custom.dataset.prop = 'color';
+      custom.title = '自定义颜色';
+      customRow.append(customLabel, custom);
+      row.append(paletteLabel, swatches, customRow);
+      content.appendChild(row);
+    } else {
+      const row = document.createElement('label');
+      row.className = 'selection-style-row';
+      row.dataset.prop = prop;
+      row.dataset.group = group;
+      const label = document.createElement('span');
+      label.textContent = prop === 'width' ? '粗细' : '透明度';
+      const input = document.createElement('input');
+      input.type = 'range';
+      input.dataset.group = group;
+      input.dataset.prop = prop;
+      const limits =
+        prop === 'width' ? this.#annotator.getWidthLimits(group) : this.#getOpacityLimits(group);
+      input.min = String(limits.min);
+      input.max = String(limits.max);
+      input.step = String(limits.step);
+      const output = document.createElement('output');
+      output.dataset.output = `${group}:${prop}`;
+      row.append(label, input, output);
+      content.appendChild(row);
+    }
+    popover.replaceChildren(head, tabs, content);
+  }
+
   #openStylePopover(prop) {
+    if (this.#stylePreview) this.#commitStylePreview();
     this.#popoverTarget = prop;
     const popover = this.#popover;
     const anchor = this.#menu?.querySelector(`.selection-menu-item[data-action="${prop}"]`);
     if (!popover || !anchor) return;
+    const penCount = this.#getGroupTargets('pen').length;
+    const highlighterCount = this.#getGroupTargets('highlighter').length;
+    this.#popoverGroup =
+      this.#popoverGroup === 'highlighter' && highlighterCount
+        ? 'highlighter'
+        : penCount
+          ? 'pen'
+          : highlighterCount
+            ? 'highlighter'
+            : 'pen';
+    popover.hidden = false;
+    this.#renderStylePopoverContent();
     this.#syncStylePopoverAvailability();
     this.#syncStylePopoverValues();
-    popover.hidden = false;
-    popover.dataset.target = prop;
     this.#layoutStylePopover(anchor);
   }
 
@@ -1567,49 +1630,46 @@ export class AnnotateSelection {
     if (!this.#popover) return;
     for (const group of ['pen', 'highlighter']) {
       const targets = this.#getGroupTargets(group);
-      const section = this.#popover.querySelector(`.selection-style-section[data-group="${group}"]`);
-      if (!section) continue;
-      section.classList.toggle('is-empty', targets.length === 0);
-      const count = section.querySelector(`[data-count="${group}"]`);
-      if (count) count.textContent = targets.length ? `已选 ${targets.length}` : '未选中';
-      for (const input of section.querySelectorAll('input')) input.disabled = targets.length === 0;
-      for (const swatch of section.querySelectorAll('.selection-swatch')) swatch.disabled = targets.length === 0;
+      const count = this.#popover.querySelector(`[data-tab-count="${group}"]`);
+      if (count) count.textContent = String(targets.length);
     }
   }
 
   #syncStylePopoverValues() {
-    if (!this.#popover) return;
-    const targetProp = this.#popover.dataset.target || this.#popoverTarget;
-    for (const row of this.#popover.querySelectorAll('.selection-style-row')) {
-      row.classList.toggle('is-target', row.dataset.prop === targetProp);
-    }
-    for (const group of ['pen', 'highlighter']) {
-      const targets = this.#getGroupTargets(group);
-      if (!targets.length) continue;
-      const first = targets[0];
-      const preview =
-        this.#stylePreview && this.#stylePreview.group === group ? this.#stylePreview : null;
-      const getValue = (prop) => {
-        if (preview && preview.prop === prop) return preview.value;
-        return first[prop] ?? (prop === 'opacity' ? 1 : prop === 'color' ? '#111111' : 2);
-      };
-      for (const input of this.#popover.querySelectorAll(`input[data-group="${group}"]`)) {
-        const prop = input.dataset.prop;
-        const value = getValue(prop);
-        if (prop === 'color') {
-          if (document.activeElement !== input) input.value = String(value).toLowerCase();
-        } else if (document.activeElement !== input) {
-          input.value = String(value);
-        }
-        const output = this.#popover.querySelector(`output[data-output="${group}:${prop}"]`);
-        if (output) {
-          output.textContent =
-            prop === 'opacity' ? Number(value).toFixed(2) : formatNumber(Number(value));
-        }
+    const popover = this.#popover;
+    if (!popover) return;
+    const group = this.#popoverGroup;
+    const prop = this.#popoverTarget;
+    const targets = this.#getGroupTargets(group);
+    if (!targets.length) return;
+    const first = targets[0];
+    const preview =
+      this.#stylePreview && this.#stylePreview.group === group && this.#stylePreview.prop === prop
+        ? this.#stylePreview
+        : null;
+    const value =
+      preview?.value ??
+      first[prop] ??
+      (prop === 'opacity' ? 1 : prop === 'color' ? '#111111' : 2);
+    for (const input of popover.querySelectorAll(`input[data-group="${group}"]`)) {
+      if (prop === 'color') {
+        if (document.activeElement !== input) input.value = String(value).toLowerCase();
+      } else if (document.activeElement !== input) {
+        input.value = String(value);
       }
-      const activeColor = String(getValue('color')).toLowerCase();
-      for (const swatch of this.#popover.querySelectorAll(`.selection-swatch[data-group="${group}"]`)) {
-        swatch.classList.toggle('is-active', String(swatch.dataset.color).toLowerCase() === activeColor);
+    }
+    const output = popover.querySelector(`output[data-output="${group}:${prop}"]`);
+    if (output) {
+      output.textContent =
+        prop === 'opacity' ? Number(value).toFixed(2) : formatNumber(Number(value));
+    }
+    if (prop === 'color') {
+      const activeColor = String(value).toLowerCase();
+      for (const swatch of popover.querySelectorAll(`.selection-swatch[data-group="${group}"]`)) {
+        swatch.classList.toggle(
+          'is-active',
+          String(swatch.dataset.color).toLowerCase() === activeColor
+        );
       }
     }
   }
