@@ -29,7 +29,7 @@ import {
   strokeHitsRect,
 } from './annotate-selection-geometry.js';
 
-const SELECTION_PAD_CSS = 6;
+const SELECTION_PAD_CSS = 2;
 const HALO_EXTRA_CSS = 4;
 const MENU_MARGIN = 8;
 const MENU_GAP = 8;
@@ -150,73 +150,18 @@ export function scaledStrokeWidth(baseWidth, tool, scale, limits) {
 }
 
 const MENU_ITEMS = [
-  {
-    action: 'resize-ratio',
-    label: '调整大小（定比例）',
-    title: '拖拽四角等比例缩放',
-    icon: '<rect x="4" y="4" width="16" height="16" rx="2"/><path d="M9 15l6-6M9 9h6v6"/>',
-  },
-  {
-    action: 'resize-free',
-    label: '调整大小（不定比例）',
-    title: '拖拽四角或四边中点自由缩放',
-    icon: '<rect x="4" y="4" width="16" height="16" rx="2"/><path d="M4 12h16M12 4v16"/>',
-  },
-  {
-    action: 'rotate',
-    label: '旋转',
-    title: '拖动右下角调整点旋转',
-    icon: '<path d="M21 12a9 9 0 1 1-2.64-6.36"/><polyline points="21 3 21 9 15 9"/>',
-  },
-  {
-    action: 'clone',
-    label: '克隆',
-    title: '复制选中笔画并向右下方偏移',
-    icon: '<rect x="8" y="8" width="12" height="12" rx="2"/><path d="M16 8V6a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h2"/>',
-  },
-  {
-    action: 'toggle-dash',
-    label: '切换虚线/实线',
-    title: '切换选中笔迹的线型',
-    icon: '<path d="M4 12h3M10 12h4M17 12h3"/>',
-  },
-  {
-    action: 'color',
-    label: '更改颜色',
-    title: '分别调整选中笔迹与荧光笔的颜色',
-    icon: '<path d="M12 3a9 9 0 1 0 0 18h1.5a2.5 2.5 0 0 0 0-5H12a2 2 0 0 1 0-4h3a6 6 0 0 0-3-9Z"/>',
-  },
-  {
-    action: 'width',
-    label: '更改粗细',
-    title: '分别调整选中笔迹与荧光笔的粗细',
-    icon: '<path d="M4 7h16M4 12h16M4 17h16"/>',
-  },
-  {
-    action: 'opacity',
-    label: '更改透明度',
-    title: '调整选中荧光笔的透明度',
-    icon: '<circle cx="12" cy="12" r="9"/><path d="M12 3v18"/><path d="M12 3a9 9 0 0 1 0 18Z" fill="currentColor" stroke="none"/>',
-  },
-  {
-    action: 'mirror-horizontal',
-    label: '水平镜像',
-    title: '以选区中心水平镜像',
-    icon: '<path d="M12 3v18"/><path d="M8 7 4 12l4 5M16 7l4 5-4 5"/>',
-  },
-  {
-    action: 'mirror-vertical',
-    label: '垂直镜像',
-    title: '以选区中心垂直镜像',
-    icon: '<path d="M3 12h18"/><path d="m7 8 5-4 5 4M7 16l5 4 5-4"/>',
-  },
-  {
-    action: 'delete',
-    label: '删除',
-    title: '删除选中笔画',
-    icon: '<path d="M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13M10 11v6M14 11v6"/>',
-    danger: true,
-  },
+  { action: 'resize-ratio', label: '定比缩放', title: '拖拽四角等比例缩放' },
+  { action: 'resize-free', label: '自由缩放', title: '拖拽四角或四边中点自由缩放' },
+  { action: 'rotate', label: '旋转', title: '拖动右下角调整点旋转' },
+  { action: 'clone', label: '克隆', title: '复制选中笔画并向右下方偏移' },
+  { action: 'toggle-dash', label: '虚/实线', title: '切换选中笔迹的线型' },
+  { action: 'color', label: '颜色', title: '分别调整选中笔迹与荧光笔的颜色' },
+  { action: 'width', label: '粗细', title: '分别调整选中笔迹与荧光笔的粗细' },
+  { action: 'opacity', label: '透明度', title: '调整选中荧光笔的透明度' },
+  { action: 'mirror-horizontal', label: '水平镜像', title: '以选区中心水平镜像' },
+  { action: 'mirror-vertical', label: '垂直镜像', title: '以选区中心垂直镜像' },
+  { action: 'delete', label: '删除', title: '删除选中笔画', danger: true },
+  { action: 'hide-menu', label: '隐藏菜单', title: '收起选区操作菜单' },
 ];
 
 export class AnnotateSelection {
@@ -225,6 +170,8 @@ export class AnnotateSelection {
   #selected = new Set();
   /** 当前选区的定向外接框 {cx,cy,width,height,rotation}；旋转提交后保持方向直到重新选区 */
   #frame = null;
+  #menuVisible = false;
+  #expandHintShown = false;
   #pageIndex = -1;
   #layer = null;
   #root = null;
@@ -318,6 +265,7 @@ export class AnnotateSelection {
     this.#pageIndex = -1;
     this.#layer = null;
     this.#transformMode = null;
+    this.#expandHintShown = false;
     this.#hideMenu();
     if (this.#root) this.#root.classList.add('is-empty');
     this.#updateMenuState();
@@ -444,12 +392,12 @@ export class AnnotateSelection {
           return true;
         }
         if (this.#isPointInBox(cssX, cssY, frame)) {
-          this.#beginTransform(layer, event, cssX, cssY, frame, 'move');
+          this.#beginBoxPress(layer, event, cssX, cssY, frame);
           return true;
         }
       }
       // 在选区外重新拉框前先收起菜单，旧选区在新选区确定前暂时隐藏
-      this.#layoutMenu();
+      this.#hideMenu();
     }
     this.#beginMarquee(layer, event, cssX, cssY);
     return true;
@@ -471,6 +419,19 @@ export class AnnotateSelection {
       this.#scheduleMarqueeFrame();
       return true;
     }
+    if (gesture.kind === 'box-press') {
+      gesture.currentX = cssX;
+      gesture.currentY = cssY;
+      if (
+        !gesture.moved &&
+        Math.hypot(cssX - gesture.startX, cssY - gesture.startY) > 4
+      ) {
+        gesture.moved = true;
+        this.#promoteBoxPressToMove(gesture);
+        this.#schedulePreviewFrame();
+      }
+      return true;
+    }
     gesture.currentX = cssX;
     gesture.currentY = cssY;
     this.#schedulePreviewFrame();
@@ -485,6 +446,14 @@ export class AnnotateSelection {
     const [cssX, cssY] = layer.clientToCss(event.clientX, event.clientY, rect);
     if (gesture.kind === 'marquee') {
       this.#finishMarquee(gesture, cssX, cssY);
+    } else if (gesture.kind === 'box-press') {
+      this.#gesture = null;
+      try {
+        gesture.layer.releasePointer(gesture.pointerId);
+      } catch {
+        // ignore
+      }
+      this.#showMenu();
     } else {
       gesture.currentX = cssX;
       gesture.currentY = cssY;
@@ -617,8 +586,17 @@ export class AnnotateSelection {
     this.#pageIndex = layer.pageIndex;
     this.#layer = layer;
     this.#transformMode = null;
+    this.#hideMenu();
     this.#sortSelectedByPageOrder();
     this.#refreshVisual();
+    if (!this.#expandHintShown) {
+      this.#expandHintShown = true;
+      window.dispatchEvent(
+        new CustomEvent('wutong:selection-hint', {
+          detail: { text: '点击蓝色选框可展开操作菜单' },
+        })
+      );
+    }
     this.#syncInteractionBusy();
   }
 
@@ -702,6 +680,44 @@ export class AnnotateSelection {
       Math.abs(local.x) <= frame.width / 2 + 2 &&
       Math.abs(local.y) <= frame.height / 2 + 2
     );
+  }
+
+  #beginBoxPress(layer, event, cssX, cssY, frame) {
+    this.#closeStylePopover({ commit: true });
+    this.#gesture = {
+      kind: 'box-press',
+      layer,
+      pointerId: event.pointerId,
+      originalFrame: { ...frame },
+      startX: cssX,
+      startY: cssY,
+      currentX: cssX,
+      currentY: cssY,
+      moved: false,
+    };
+    layer.capturePointer(event.pointerId);
+  }
+
+  /** 点击选框后拖动超过阈值：把“点击/拖动”手势升级为移动选区 */
+  #promoteBoxPressToMove(press) {
+    const strokes = [...this.#selected];
+    if (!strokes.length) return;
+    const layer = press.layer;
+    const snapshots = new Map(strokes.map((stroke) => [stroke.id, captureStrokeSnapshot(stroke)]));
+    layer.removeStrokesRendering(strokes, { immediate: strokes.length <= IMMEDIATE_HIDE_LIMIT });
+    Object.assign(press, {
+      kind: 'transform',
+      mode: 'move',
+      handle: 'move',
+      strokes,
+      snapshots,
+      preview: null,
+      startAngle: 0,
+    });
+    this.#syncInteractionBusy();
+    this.#redrawSelectionOverlay();
+    this.#hideMenu();
+    if (this.#root) this.#root.classList.add('is-dragging');
   }
 
   #beginTransform(layer, event, cssX, cssY, frame, handle) {
@@ -1102,11 +1118,17 @@ export class AnnotateSelection {
 
   #handleMenuAction(action) {
     if (!this.#selected.size) return;
+    if (action === 'hide-menu') {
+      this.#hideMenu();
+      return;
+    }
     const styleActions = { color: 'color', width: 'width', opacity: 'opacity' };
     if (styleActions[action]) {
+      this.#hideMenu();
       this.#openStylePopover(styleActions[action]);
       return;
     }
+    this.#hideMenu();
     this.#closeStylePopover({ commit: true });
     if (this.#gesture) this.cancelGesture();
     if (action === 'resize-ratio' || action === 'resize-free' || action === 'rotate') {
@@ -1325,6 +1347,7 @@ export class AnnotateSelection {
     this.#redrawSelectionOverlay();
     this.#updateMenuState();
     this.#layoutMenu();
+    this.#layoutStylePanel();
   }
 
   #getSelectionFrame() {
@@ -1524,30 +1547,40 @@ export class AnnotateSelection {
   }
 
   #hideMenu() {
+    this.#menuVisible = false;
     this.#menu?.classList.remove('open');
   }
 
+  #showMenu() {
+    if (!this.#selected.size) return;
+    this.#menuVisible = true;
+    this.#layoutMenu();
+  }
+
   #layoutMenu() {
-    if (!this.#menu || !this.#selected.size || !this.#box || !this.#layer) return;
-    if (this.#gesture) {
-      this.#hideMenu();
+    if (!this.#menu) return;
+    if (!this.#menuVisible || !this.#selected.size || !this.#box || !this.#layer || this.#gesture) {
+      this.#menu.classList.remove('open');
       return;
     }
     const menu = this.#menu;
-    const compact = window.innerWidth < 560;
-    const width = Math.max(
-      220,
-      Math.min(compact ? 300 : 420, window.innerWidth - MENU_MARGIN * 2)
-    );
-    menu.style.width = `${width}px`;
-    menu.style.maxWidth = `${window.innerWidth - MENU_MARGIN * 2}px`;
-    menu.style.gridTemplateColumns = compact ? 'minmax(0, 1fr)' : 'repeat(2, minmax(0, 1fr))';
+    const maxWidth = Math.max(220, Math.min(300, window.innerWidth - MENU_MARGIN * 2));
+    menu.style.boxSizing = 'border-box';
+    menu.style.display = 'flex';
+    menu.style.flexDirection = 'row';
+    menu.style.flexWrap = 'wrap';
+    menu.style.justifyContent = 'flex-start';
+    menu.style.alignContent = 'center';
+    menu.style.width = 'max-content';
+    menu.style.maxWidth = `${maxWidth}px`;
+    menu.style.gridTemplateColumns = 'none';
     menu.style.right = 'auto';
     menu.style.bottom = 'auto';
     menu.style.left = '0px';
     menu.style.top = '0px';
     menu.style.visibility = 'hidden';
     menu.classList.add('open');
+    const width = Math.min(menu.offsetWidth || maxWidth, maxWidth);
     const height = menu.offsetHeight;
     const selectionRect = this.#box.getBoundingClientRect();
     const box = {
@@ -1615,7 +1648,9 @@ export class AnnotateSelection {
     if (this.#layoutRaf) return;
     this.#layoutRaf = requestAnimationFrame(() => {
       this.#layoutRaf = 0;
-      if (this.#selected.size && !this.#gesture) this.#layoutMenu();
+      if (!this.#selected.size || this.#gesture) return;
+      this.#layoutMenu();
+      this.#layoutStylePanel();
     });
   }
 
@@ -1636,18 +1671,9 @@ export class AnnotateSelection {
       button.dataset.action = item.action;
       button.title = item.title;
       button.setAttribute('aria-pressed', 'false');
-      const icon = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
-      icon.setAttribute('viewBox', '0 0 24 24');
-      icon.setAttribute('fill', 'none');
-      icon.setAttribute('stroke', 'currentColor');
-      icon.setAttribute('stroke-width', '2');
-      icon.setAttribute('stroke-linecap', 'round');
-      icon.setAttribute('stroke-linejoin', 'round');
-      icon.setAttribute('aria-hidden', 'true');
-      icon.innerHTML = item.icon || '';
-      const label = document.createElement('span');
-      label.textContent = item.label;
-      button.append(icon, label);
+      button.textContent = item.label;
+      // 菜单项按文字宽度自适应排列，不固定每行两项
+      button.style.flex = '0 0 auto';
       button.addEventListener('pointerdown', (event) => {
         event.stopPropagation();
         button.classList.add('pressed');
@@ -1904,6 +1930,7 @@ export class AnnotateSelection {
     this.#renderStylePopoverContent();
     this.#syncStylePopoverAvailability();
     this.#syncStylePopoverValues();
+    this.#layoutStylePanel();
   }
 
   #closeStylePopover({ commit = false } = {}) {
@@ -1914,7 +1941,58 @@ export class AnnotateSelection {
     }
     if (commit) this.#commitStylePreview();
     popover.classList.remove('open');
-    if (this.#selected.size && !this.#gesture) this.#layoutMenu();
+  }
+
+  /** 样式面板复用 .panel 外观，但定位在选框旁边（优先右侧 / 左侧） */
+  #layoutStylePanel() {
+    const panel = this.#popover;
+    if (!panel || !panel.classList.contains('open') || !this.#box) return;
+    const width = panel.offsetWidth;
+    const height = panel.offsetHeight;
+    if (!width || !height) return;
+    const rect = this.#box.getBoundingClientRect();
+    const gap = 12;
+    const margin = MENU_MARGIN;
+    const dock = document.getElementById('dockMain');
+    const dockVisible = dock && dock.getClientRects().length > 0;
+    const safeBottom = Math.max(
+      margin + height,
+      Math.min(
+        window.innerHeight - margin,
+        dockVisible ? dock.getBoundingClientRect().top - MENU_GAP : window.innerHeight - margin
+      )
+    );
+    const maxLeft = Math.max(margin, window.innerWidth - margin - width);
+    const maxTop = Math.max(margin, safeBottom - height);
+    const clampX = (left) => Math.round(clamp(left, margin, maxLeft));
+    const clampY = (top) => Math.round(clamp(top, margin, maxTop));
+    const candidates = [
+      { left: rect.right + gap, top: rect.top + rect.height / 2 - height / 2 },
+      { left: rect.left - width - gap, top: rect.top + rect.height / 2 - height / 2 },
+      { left: rect.left + rect.width / 2 - width / 2, top: rect.bottom + gap },
+      { left: rect.left + rect.width / 2 - width / 2, top: rect.top - height - gap },
+    ];
+    let chosen = candidates.find(
+      (candidate) =>
+        candidate.left >= margin &&
+        candidate.left + width <= window.innerWidth - margin &&
+        candidate.top >= margin &&
+        candidate.top + height <= safeBottom
+    );
+    if (!chosen) {
+      const side =
+        rect.right + gap + width <= window.innerWidth - margin
+          ? candidates[0]
+          : rect.left - gap - width >= margin
+            ? candidates[1]
+            : candidates[2];
+      chosen = { left: side.left, top: side.top };
+    }
+    panel.style.transform = 'none';
+    panel.style.left = `${clampX(chosen.left)}px`;
+    panel.style.top = `${clampY(chosen.top)}px`;
+    panel.style.right = 'auto';
+    panel.style.bottom = 'auto';
   }
 
   #syncStylePopoverAvailability() {

@@ -1263,6 +1263,12 @@ export function initUiBindings(app) {
     showColorPicker(`selection-${detail.group === 'highlighter' ? 'highlighter' : 'pen'}`, detail.color, detail.onPick);
   });
 
+  // 选区操作菜单默认收起；首次框选只提示一次如何展开，沿用现有 toast。
+  window.addEventListener('wutong:selection-hint', (event) => {
+    const text = event.detail?.text;
+    if (text) showToast(text, 2400);
+  });
+
   let eyedropperTool = null;
   let eyedropperCleanup = null;
   let sampleCanvas = null;

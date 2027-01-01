@@ -1302,13 +1302,24 @@ body.tool-select .annotation-active {
 .selection-box {
   position: absolute;
   box-sizing: border-box;
+  pointer-events: none;
+  will-change: transform;
+}
+
+/* 边框画在独立伪元素上，不能占用内容盒尺寸：
+   canvas / handles 与选区坐标严格重合，蓝色描边才不会压到内容或出现偏移。 */
+.selection-box::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  z-index: 1;
+  box-sizing: border-box;
   border: 1.5px solid #2563eb;
   border-radius: 2px;
   box-shadow:
     0 0 0 1px rgba(255, 255, 255, 0.88),
     0 2px 12px rgba(37, 99, 235, 0.2);
   pointer-events: none;
-  will-change: transform;
 }
 
 .annotation-selection-overlay.is-marquee .selection-box {
@@ -1321,12 +1332,14 @@ body.tool-select .annotation-active {
   display: block;
   width: 100%;
   height: 100%;
+  z-index: 0;
   pointer-events: none;
 }
 
 .selection-handles {
   position: absolute;
   inset: 0;
+  z-index: 2;
   pointer-events: none;
 }
 
