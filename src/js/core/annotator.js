@@ -1477,10 +1477,11 @@ class AnnotationPage {
   }
 
   /** 撤销删除：把笔画插回原位置，做一次脏矩形重绘（要按叠放顺序重画） */
-  restoreStrokesRendering(strokes, { immediate = false } = {}) {
+  restoreStrokesRendering(strokes, { immediate = false, extraBoxes = null } = {}) {
     if (!this.#viewport || !strokes.length) return;
     const region = { minX: Infinity, minY: Infinity, maxX: -Infinity, maxY: -Infinity };
     const boxes = [];
+    if (Array.isArray(extraBoxes)) boxes.push(...extraBoxes);
     for (const stroke of strokes) {
       bboxUnionInto(region, computeStrokeBBox(stroke));
       this.#indexAdd(stroke);
@@ -1490,8 +1491,48 @@ class AnnotationPage {
     this.#syncOrder();
     // 撤销擦除 / 重做新增：少量笔迹立即局部重画，避免等异步分块造成“点了没反应”
     if (immediate && boxes.length) this.#redrawBoxesImmediately(boxes);
-    else this.#redrawPdfRegion(region);
+    else {
+      this.#redrawPdfRegion(region);
+      if (Array.isArray(extraBoxes)) {
+        for (const box of extraBoxes) this.#redrawCssRect(box);
+      }
+    }
     this.#eraserMap?.restoreStrokes(strokes);
+  }
+
+  /**
+   * 选区提交后彻底重建当前可见分块：先清空每块的全部分层，再按最新笔画数据重画。
+   * 只靠局部 clearRect 在隐藏期间的分块补画/取消队列交错时，可能残留旧位置或旧样式像素；
+   * 这里同步重建能保证松手当帧看到的就是最终结果。
+   */
+  rebuildVisibleTilesNow() {
+    if (this.#destroyed || !this.#viewport) return;
+    this.#historyPathCache.clear();
+    this.#paintQueue.clear();
+    for (const tile of this.#tiles.values()) {
+      tile.paint = null;
+      const strokes = this.orderedStrokesInCssRect(tile.rect);
+      const groups = new Set();
+      for (const stroke of strokes) groups.add(this.#groupForStroke(stroke));
+      for (const [group, layer] of [...tile.layers]) {
+        if (!groups.has(group)) {
+          layer.canvas.width = 0;
+          layer.canvas.height = 0;
+          layer.canvas.remove();
+          tile.layers.delete(group);
+        }
+      }
+      for (const group of groups) this.#clearTileLayer(this.#tileLayer(tile, group));
+      for (const stroke of strokes) {
+        const layer = this.#tileLayer(tile, this.#groupForStroke(stroke));
+        this.#drawHistoryStroke(layer.ctx, stroke);
+      }
+    }
+  }
+
+  /** 笔画几何/线宽变化后清掉按对象缓存的 Path2D，避免继续用旧路径重画 */
+  clearStrokePathCache() {
+    this.#historyPathCache.clear();
   }
 
   /* ---------------- 实时层：增量绘制 / 脏矩形 ----------------
@@ -2205,12 +2246,21 @@ export class Annotator {
   /** 选区控制器已临时隐藏这些笔画；提交时原地改数据、恢复渲染并记入历史栈 */
   commitHiddenSelectionChanges(pageIndex, changes, hiddenStrokes = null) {
     if (!Array.isArray(changes) || changes.length === 0) return;
-    for (const change of changes) applyStrokeSnapshot(change.stroke, change.after);
     const restore = Array.isArray(hiddenStrokes)
       ? hiddenStrokes
       : changes.map((change) => change.stroke);
     const layer = this.#layers.get(pageIndex + 1);
-    layer?.restoreStrokesRendering(restore, { immediate: restore.length <= IMMEDIATE_REDRAW_STROKES });
+    // 预览期间原笔画已从索引暂时移除，但底层分块可能仍残留旧位置/旧样式的像素。
+    // 提交时把旧几何包围盒和新几何包围盒一起标脏，确保松手后不会继续显示前样式。
+    const oldBoxes = layer?.ready
+      ? restore.map((stroke) => layer.pdfBoxToCssRect(computeStrokeBBox(stroke), 0))
+      : null;
+    for (const change of changes) applyStrokeSnapshot(change.stroke, change.after);
+    layer?.restoreStrokesRendering(restore, {
+      immediate: restore.length <= 200,
+      extraBoxes: oldBoxes,
+    });
+    layer?.rebuildVisibleTilesNow?.();
     this.#contentRevision += 1;
     this.#history.record(new ModifyStrokesCommand({ pageIndex, changes }));
     this.#notify();
@@ -2479,6 +2529,7 @@ export class Annotator {
       const snapshot = which === 'before' ? change.before : change.after;
       applyStrokeSnapshot(change.stroke, snapshot);
     }
+    layer?.clearStrokePathCache();
     layer?.restoreStrokesRendering(strokes, {
       immediate: strokes.length <= IMMEDIATE_REDRAW_STROKES,
     });

@@ -104,24 +104,127 @@ function rectContains(outer, inner) {
   );
 }
 
+function frameFromAxisRect(rect, rotation = 0) {
+  return {
+    cx: rect.x + rect.width / 2,
+    cy: rect.y + rect.height / 2,
+    width: rect.width,
+    height: rect.height,
+    rotation,
+  };
+}
+
+function axisRectOfFrame(frame) {
+  if (!frame) return null;
+  const cos = Math.cos(frame.rotation || 0);
+  const sin = Math.sin(frame.rotation || 0);
+  const hw = frame.width / 2;
+  const hh = frame.height / 2;
+  let minX = Infinity;
+  let minY = Infinity;
+  let maxX = -Infinity;
+  let maxY = -Infinity;
+  for (const [sx, sy] of [[-1, -1], [1, -1], [1, 1], [-1, 1]]) {
+    const x = frame.cx + cos * hw * sx - sin * hh * sy;
+    const y = frame.cy + sin * hw * sx + cos * hh * sy;
+    if (x < minX) minX = x;
+    if (y < minY) minY = y;
+    if (x > maxX) maxX = x;
+    if (y > maxY) maxY = y;
+  }
+  return { x: minX, y: minY, width: maxX - minX, height: maxY - minY };
+}
+
+/**
+ * 缩放后笔迹粗细重新按拖拽比例计算，并对齐现有粗细滑块的最小分度。
+ * 非等比缩放时使用几何平均倍率，保证同一笔画的线宽在任意方向都一致。
+ */
+export function scaledStrokeWidth(baseWidth, tool, scale, limits) {
+  const width = Number(baseWidth) || 1;
+  const factor = Number.isFinite(Number(scale)) && Number(scale) > 0 ? Number(scale) : 1;
+  const min = Number.isFinite(Number(limits?.min)) ? Number(limits.min) : 0.5;
+  const max = Number.isFinite(Number(limits?.max)) ? Number(limits.max) : 20;
+  const step = Number.isFinite(Number(limits?.step)) && Number(limits.step) > 0 ? Number(limits.step) : 0.5;
+  const quantized = Math.round((width * factor) / step) * step;
+  return clamp(Number(quantized.toFixed(4)), min, max);
+}
+
 const MENU_ITEMS = [
-  { action: 'resize-ratio', label: '调整大小（定比例）', title: '拖拽四角等比例缩放' },
-  { action: 'resize-free', label: '调整大小（不定比例）', title: '拖拽四角或四边中点自由缩放' },
-  { action: 'rotate', label: '旋转', title: '拖动右下角调整点旋转' },
-  { action: 'clone', label: '克隆', title: '复制选中笔画并向右下方偏移' },
-  { action: 'toggle-dash', label: '切换虚线/实线', title: '切换选中笔迹的线型' },
-  { action: 'color', label: '更改颜色', title: '分别调整选中笔迹与荧光笔的颜色' },
-  { action: 'width', label: '更改粗细', title: '分别调整选中笔迹与荧光笔的粗细' },
-  { action: 'opacity', label: '更改透明度', title: '分别调整选中笔迹与荧光笔的透明度' },
-  { action: 'mirror-horizontal', label: '水平镜像', title: '以选区中心水平镜像' },
-  { action: 'mirror-vertical', label: '垂直镜像', title: '以选区中心垂直镜像' },
-  { action: 'delete', label: '删除', title: '删除选中笔画', danger: true },
+  {
+    action: 'resize-ratio',
+    label: '调整大小（定比例）',
+    title: '拖拽四角等比例缩放',
+    icon: '<rect x="4" y="4" width="16" height="16" rx="2"/><path d="M9 15l6-6M9 9h6v6"/>',
+  },
+  {
+    action: 'resize-free',
+    label: '调整大小（不定比例）',
+    title: '拖拽四角或四边中点自由缩放',
+    icon: '<rect x="4" y="4" width="16" height="16" rx="2"/><path d="M4 12h16M12 4v16"/>',
+  },
+  {
+    action: 'rotate',
+    label: '旋转',
+    title: '拖动右下角调整点旋转',
+    icon: '<path d="M21 12a9 9 0 1 1-2.64-6.36"/><polyline points="21 3 21 9 15 9"/>',
+  },
+  {
+    action: 'clone',
+    label: '克隆',
+    title: '复制选中笔画并向右下方偏移',
+    icon: '<rect x="8" y="8" width="12" height="12" rx="2"/><path d="M16 8V6a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h2"/>',
+  },
+  {
+    action: 'toggle-dash',
+    label: '切换虚线/实线',
+    title: '切换选中笔迹的线型',
+    icon: '<path d="M4 12h3M10 12h4M17 12h3"/>',
+  },
+  {
+    action: 'color',
+    label: '更改颜色',
+    title: '分别调整选中笔迹与荧光笔的颜色',
+    icon: '<path d="M12 3a9 9 0 1 0 0 18h1.5a2.5 2.5 0 0 0 0-5H12a2 2 0 0 1 0-4h3a6 6 0 0 0-3-9Z"/>',
+  },
+  {
+    action: 'width',
+    label: '更改粗细',
+    title: '分别调整选中笔迹与荧光笔的粗细',
+    icon: '<path d="M4 7h16M4 12h16M4 17h16"/>',
+  },
+  {
+    action: 'opacity',
+    label: '更改透明度',
+    title: '调整选中荧光笔的透明度',
+    icon: '<circle cx="12" cy="12" r="9"/><path d="M12 3v18"/><path d="M12 3a9 9 0 0 1 0 18Z" fill="currentColor" stroke="none"/>',
+  },
+  {
+    action: 'mirror-horizontal',
+    label: '水平镜像',
+    title: '以选区中心水平镜像',
+    icon: '<path d="M12 3v18"/><path d="M8 7 4 12l4 5M16 7l4 5-4 5"/>',
+  },
+  {
+    action: 'mirror-vertical',
+    label: '垂直镜像',
+    title: '以选区中心垂直镜像',
+    icon: '<path d="M3 12h18"/><path d="m7 8 5-4 5 4M7 16l5 4 5-4"/>',
+  },
+  {
+    action: 'delete',
+    label: '删除',
+    title: '删除选中笔画',
+    icon: '<path d="M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13M10 11v6M14 11v6"/>',
+    danger: true,
+  },
 ];
 
 export class AnnotateSelection {
   #annotator;
   /** @type {Set<object>} 选中的笔画对象；始终保持页面中的叠放顺序 */
   #selected = new Set();
+  /** 当前选区的定向外接框 {cx,cy,width,height,rotation}；旋转提交后保持方向直到重新选区 */
+  #frame = null;
   #pageIndex = -1;
   #layer = null;
   #root = null;
@@ -179,7 +282,8 @@ export class AnnotateSelection {
 
   getSelectionState() {
     const layer = this.#resolveLayer(false);
-    const rect = layer ? this.#getSelectionRect() : null;
+    const frame = layer ? this.#getSelectionFrame() : null;
+    const rect = frame ? { ...axisRectOfFrame(frame), rotation: frame.rotation } : null;
     const counts = { pen: 0, highlighter: 0 };
     for (const stroke of this.#selected) counts[stroke.tool === 'highlighter' ? 'highlighter' : 'pen'] += 1;
     return {
@@ -210,10 +314,11 @@ export class AnnotateSelection {
     this.#cancelStylePreview();
     this.#closeStylePopover();
     this.#selected.clear();
+    this.#frame = null;
     this.#pageIndex = -1;
     this.#layer = null;
     this.#transformMode = null;
-    if (this.#menu) this.#menu.hidden = true;
+    this.#hideMenu();
     if (this.#root) this.#root.classList.add('is-empty');
     this.#updateMenuState();
     this.#syncInteractionBusy();
@@ -246,7 +351,7 @@ export class AnnotateSelection {
           immediate: gesture.strokes.length <= IMMEDIATE_HIDE_LIMIT,
         });
       }
-      this.#resetBoxTransform(gesture.originalRect);
+      this.#resetBoxTransform(gesture.originalFrame);
       if (this.#root) {
         this.#root.classList.remove('is-marquee', 'is-dragging');
       }
@@ -276,7 +381,7 @@ export class AnnotateSelection {
     this.#marqueeRect = null;
     this.#marqueePath = null;
     this.#layer = null;
-    if (this.#menu) this.#menu.hidden = true;
+    this.#hideMenu();
   }
 
   handleViewChanged(pageIndex) {
@@ -301,16 +406,18 @@ export class AnnotateSelection {
     }
     if (!this.#selected.size) {
       this.#selected.clear();
+      this.#frame = null;
       this.#pageIndex = -1;
       this.#layer = null;
       this.#transformMode = null;
       if (this.#root) this.#root.classList.add('is-empty');
-      if (this.#menu) this.#menu.hidden = true;
+      this.#hideMenu();
       this.#closeStylePopover();
       this.#updateMenuState();
       return;
     }
     if (removed) this.#sortSelectedByPageOrder();
+    this.#tightenSelectionFrame();
     this.#refreshVisual();
   }
 
@@ -329,15 +436,15 @@ export class AnnotateSelection {
     const [cssX, cssY] = layer.clientToCss(event.clientX, event.clientY, rect);
     this.#layer = layer;
     if (this.#selected.size && this.#pageIndex === layer.pageIndex) {
-      const box = this.#getSelectionRect();
-      if (box) {
-        const handle = this.#hitTestHandle(cssX, cssY, box);
+      const frame = this.#getSelectionFrame();
+      if (frame) {
+        const handle = this.#hitTestHandle(cssX, cssY, frame);
         if (handle && this.#transformMode) {
-          this.#beginTransform(layer, event, cssX, cssY, box, handle);
+          this.#beginTransform(layer, event, cssX, cssY, frame, handle);
           return true;
         }
-        if (this.#isPointInBox(cssX, cssY, box)) {
-          this.#beginTransform(layer, event, cssX, cssY, box, 'move');
+        if (this.#isPointInBox(cssX, cssY, frame)) {
+          this.#beginTransform(layer, event, cssX, cssY, frame, 'move');
           return true;
         }
       }
@@ -506,6 +613,7 @@ export class AnnotateSelection {
       return;
     }
     this.#selected = selected;
+    this.#frame = null;
     this.#pageIndex = layer.pageIndex;
     this.#layer = layer;
     this.#transformMode = null;
@@ -534,11 +642,12 @@ export class AnnotateSelection {
 
   #clearSelectionOnly() {
     this.#selected.clear();
+    this.#frame = null;
     this.#pageIndex = -1;
     this.#layer = null;
     this.#transformMode = null;
     if (this.#root) this.#root.classList.add('is-empty');
-    if (this.#menu) this.#menu.hidden = true;
+    this.#hideMenu();
     this.#closeStylePopover({ commit: false });
     this.#updateMenuState();
   }
@@ -554,21 +663,23 @@ export class AnnotateSelection {
 
   /* ---------------- 变换会话 ---------------- */
 
-  #hitTestHandle(cssX, cssY, box) {
+  #hitTestHandle(cssX, cssY, frame) {
     if (!this.#transformMode) return null;
+    const local = this.#toFrameLocal(cssX, cssY, frame);
+    const hw = frame.width / 2;
+    const hh = frame.height / 2;
     if (this.#transformMode === 'rotate') {
-      const rotate = { x: box.x + box.width, y: box.y + box.height };
-      return Math.hypot(cssX - rotate.x, cssY - rotate.y) <= HANDLE_HIT_RADIUS + 2 ? 'rotate' : null;
+      return Math.hypot(local.x - hw, local.y - hh) <= HANDLE_HIT_RADIUS + 2 ? 'rotate' : null;
     }
     const points = {
-      nw: [box.x, box.y],
-      n: [box.x + box.width / 2, box.y],
-      ne: [box.x + box.width, box.y],
-      e: [box.x + box.width, box.y + box.height / 2],
-      se: [box.x + box.width, box.y + box.height],
-      s: [box.x + box.width / 2, box.y + box.height],
-      sw: [box.x, box.y + box.height],
-      w: [box.x, box.y + box.height / 2],
+      nw: [-hw, -hh],
+      n: [0, -hh],
+      ne: [hw, -hh],
+      e: [hw, 0],
+      se: [hw, hh],
+      s: [0, hh],
+      sw: [-hw, hh],
+      w: [-hw, 0],
     };
     const names =
       this.#transformMode === 'resize-ratio' ? ['nw', 'ne', 'se', 'sw'] : ['nw', 'n', 'ne', 'e', 'se', 's', 'sw', 'w'];
@@ -576,7 +687,7 @@ export class AnnotateSelection {
     let nearestDistance = HANDLE_HIT_RADIUS;
     for (const name of names) {
       const [hx, hy] = points[name];
-      const distance = Math.hypot(cssX - hx, cssY - hy);
+      const distance = Math.hypot(local.x - hx, local.y - hy);
       if (distance <= nearestDistance) {
         nearest = name;
         nearestDistance = distance;
@@ -585,19 +696,19 @@ export class AnnotateSelection {
     return nearest;
   }
 
-  #isPointInBox(cssX, cssY, box) {
+  #isPointInBox(cssX, cssY, frame) {
+    const local = this.#toFrameLocal(cssX, cssY, frame);
     return (
-      cssX >= box.x - 2 &&
-      cssX <= box.x + box.width + 2 &&
-      cssY >= box.y - 2 &&
-      cssY <= box.y + box.height + 2
+      Math.abs(local.x) <= frame.width / 2 + 2 &&
+      Math.abs(local.y) <= frame.height / 2 + 2
     );
   }
 
-  #beginTransform(layer, event, cssX, cssY, box, handle) {
+  #beginTransform(layer, event, cssX, cssY, frame, handle) {
     const strokes = [...this.#selected];
     if (!strokes.length) return;
     this.#closeStylePopover({ commit: true });
+    const startLocal = this.#toFrameLocal(cssX, cssY, frame);
     const snapshots = new Map(strokes.map((stroke) => [stroke.id, captureStrokeSnapshot(stroke)]));
     // 临时从历史分块/索引里隐藏原笔画；覆盖层继续显示它们，拖动时只改覆盖层的 CSS 变换
     layer.removeStrokesRendering(strokes, { immediate: strokes.length <= IMMEDIATE_HIDE_LIMIT });
@@ -610,13 +721,13 @@ export class AnnotateSelection {
       pointerId: event.pointerId,
       strokes,
       snapshots,
-      originalRect: { ...box },
+      originalFrame: { ...frame },
       startX: cssX,
       startY: cssY,
       currentX: cssX,
       currentY: cssY,
       preview: null,
-      startAngle: Math.atan2(cssY - (box.y + box.height / 2), cssX - (box.x + box.width / 2)),
+      startAngle: Math.atan2(startLocal.y, startLocal.x),
     };
     this.#syncInteractionBusy();
     // 原笔画已经被临时隐藏：立刻把覆盖层从“仅描边环”切到“完整笔迹预览”，
@@ -628,7 +739,7 @@ export class AnnotateSelection {
   }
 
   #computeTransformPreview(gesture, cssX, cssY) {
-    const original = gesture.originalRect;
+    const frame = gesture.originalFrame;
     if (gesture.mode === 'move') {
       const dx = cssX - gesture.startX;
       const dy = cssY - gesture.startY;
@@ -636,60 +747,78 @@ export class AnnotateSelection {
         kind: 'move',
         dx,
         dy,
-        rect: { x: original.x + dx, y: original.y + dy, width: original.width, height: original.height },
+        sx: 1,
+        sy: 1,
+        target: { ...frame, cx: frame.cx + dx, cy: frame.cy + dy },
       };
     }
+    const local = this.#toFrameLocal(cssX, cssY, frame);
     if (gesture.mode === 'rotate') {
-      const cx = original.x + original.width / 2;
-      const cy = original.y + original.height / 2;
-      const angle = Math.atan2(cssY - cy, cssX - cx) - gesture.startAngle;
-      return { kind: 'rotate', angle, cx, cy, rect: { ...original } };
+      const angle = Math.atan2(local.y, local.x) - gesture.startAngle;
+      return {
+        kind: 'rotate',
+        angle,
+        sx: 1,
+        sy: 1,
+        target: { ...frame, rotation: frame.rotation + angle },
+      };
     }
     const handle = gesture.handle;
     const signX = handle.includes('w') ? -1 : handle.includes('e') ? 1 : 0;
     const signY = handle.includes('n') ? -1 : handle.includes('s') ? 1 : 0;
+    const halfW = frame.width / 2;
+    const halfH = frame.height / 2;
+    const cos = Math.cos(frame.rotation);
+    const sin = Math.sin(frame.rotation);
+    const centerFromLocal = (offsetX, offsetY) => ({
+      cx: frame.cx + cos * offsetX - sin * offsetY,
+      cy: frame.cy + sin * offsetX + cos * offsetY,
+    });
     if (gesture.mode === 'resize-ratio') {
-      const anchorX = signX > 0 ? original.x : original.x + original.width;
-      const anchorY = signY > 0 ? original.y : original.y + original.height;
-      const diagX = signX * original.width;
-      const diagY = signY * original.height;
+      const anchorX = signX > 0 ? -halfW : halfW;
+      const anchorY = signY > 0 ? -halfH : halfH;
+      const diagX = signX * frame.width;
+      const diagY = signY * frame.height;
       const denom = diagX * diagX + diagY * diagY || 1;
-      let scale = ((cssX - anchorX) * diagX + (cssY - anchorY) * diagY) / denom;
-      const minScale = Math.max(MIN_RESIZE_CSS / original.width, MIN_RESIZE_CSS / original.height, 0.02);
+      let scale = ((local.x - anchorX) * diagX + (local.y - anchorY) * diagY) / denom;
+      const minScale = Math.max(MIN_RESIZE_CSS / frame.width, MIN_RESIZE_CSS / frame.height, 0.02);
       scale = clamp(scale, minScale, 32);
-      const width = original.width * scale;
-      const height = original.height * scale;
+      const width = frame.width * scale;
+      const height = frame.height * scale;
+      const offsetX = signX > 0 ? anchorX + width / 2 : anchorX - width / 2;
+      const offsetY = signY > 0 ? anchorY + height / 2 : anchorY - height / 2;
       return {
         kind: 'resize',
-        sx: width / original.width,
-        sy: height / original.height,
-        rect: {
-          x: signX > 0 ? anchorX : anchorX - width,
-          y: signY > 0 ? anchorY : anchorY - height,
-          width,
-          height,
-        },
+        sx: width / frame.width,
+        sy: height / frame.height,
+        target: { ...centerFromLocal(offsetX, offsetY), width, height, rotation: frame.rotation },
       };
     }
-    let x = original.x;
-    let y = original.y;
-    let width = original.width;
-    let height = original.height;
+    let left = -halfW;
+    let right = halfW;
+    let top = -halfH;
+    let bottom = halfH;
     if (signX !== 0) {
-      const anchorX = signX > 0 ? original.x : original.x + original.width;
-      width = Math.max(MIN_RESIZE_CSS, signX > 0 ? cssX - anchorX : anchorX - cssX);
-      x = signX > 0 ? anchorX : anchorX - width;
+      const anchorX = signX > 0 ? left : right;
+      const width = Math.max(MIN_RESIZE_CSS, signX > 0 ? local.x - anchorX : anchorX - local.x);
+      if (signX > 0) right = anchorX + width;
+      else left = anchorX - width;
     }
     if (signY !== 0) {
-      const anchorY = signY > 0 ? original.y : original.y + original.height;
-      height = Math.max(MIN_RESIZE_CSS, signY > 0 ? cssY - anchorY : anchorY - cssY);
-      y = signY > 0 ? anchorY : anchorY - height;
+      const anchorY = signY > 0 ? top : bottom;
+      const height = Math.max(MIN_RESIZE_CSS, signY > 0 ? local.y - anchorY : anchorY - local.y);
+      if (signY > 0) bottom = anchorY + height;
+      else top = anchorY - height;
     }
+    const width = right - left;
+    const height = bottom - top;
+    const offsetX = (left + right) / 2;
+    const offsetY = (top + bottom) / 2;
     return {
       kind: 'resize',
-      sx: width / original.width,
-      sy: height / original.height,
-      rect: { x, y, width, height },
+      sx: width / frame.width,
+      sy: height / frame.height,
+      target: { ...centerFromLocal(offsetX, offsetY), width, height, rotation: frame.rotation },
     };
   }
 
@@ -701,38 +830,43 @@ export class AnnotateSelection {
       if (!gesture || gesture.kind !== 'transform' || !this.#box) return;
       const preview = this.#computeTransformPreview(gesture, gesture.currentX, gesture.currentY);
       gesture.preview = preview;
-      this.#applyPreviewToBox(preview, gesture.originalRect);
+      this.#applyPreviewToBox(preview, gesture.originalFrame);
     });
   }
 
-  #applyPreviewToBox(preview, original) {
+  #applyPreviewToBox(preview, baseFrame) {
     const box = this.#box;
     if (!box) return;
     // 预览阶段不改 left/top/width/height（避免每帧触发布局与重绘）；
-    // 只写 transform，让浏览器直接把已栅格化的覆盖层交给合成器移动/缩放。
-    if (preview.kind === 'rotate') {
-      box.style.transformOrigin = `${preview.cx - original.x}px ${preview.cy - original.y}px`;
-      box.style.transform = `rotate(${preview.angle}rad)`;
-      return;
-    }
+    // 用统一的矩阵把旋转后的定向框映射到目标框，避免变换顺序随旋转状态出错。
+    const target = preview.target;
+    const angle = target.rotation;
+    const cos = Math.cos(angle);
+    const sin = Math.sin(angle);
+    const a = cos * preview.sx;
+    const b = sin * preview.sx;
+    const c = -sin * preview.sy;
+    const d = cos * preview.sy;
+    const bcx = baseFrame.width / 2;
+    const bcy = baseFrame.height / 2;
+    const baseOriginX = baseFrame.cx - bcx;
+    const baseOriginY = baseFrame.cy - bcy;
+    const absTx = target.cx - (a * bcx + c * bcy);
+    const absTy = target.cy - (b * bcx + d * bcy);
     box.style.transformOrigin = '0 0';
-    if (preview.kind === 'move') {
-      box.style.transform = `translate(${preview.dx}px, ${preview.dy}px)`;
-    } else {
-      const translateX = preview.rect.x - original.x;
-      const translateY = preview.rect.y - original.y;
-      box.style.transform = `translate(${translateX}px, ${translateY}px) scale(${preview.sx}, ${preview.sy})`;
-    }
+    box.style.transform = `matrix(${a}, ${b}, ${c}, ${d}, ${absTx - baseOriginX}, ${absTy - baseOriginY})`;
   }
 
-  #resetBoxTransform(rect) {
-    if (!this.#box || !rect) return;
-    this.#box.style.left = `${rect.x}px`;
-    this.#box.style.top = `${rect.y}px`;
-    this.#box.style.width = `${rect.width}px`;
-    this.#box.style.height = `${rect.height}px`;
-    this.#box.style.transform = 'none';
-    this.#box.style.transformOrigin = '';
+  #resetBoxTransform(frame) {
+    if (!this.#box || !frame) return;
+    const left = frame.cx - frame.width / 2;
+    const top = frame.cy - frame.height / 2;
+    this.#box.style.left = `${left}px`;
+    this.#box.style.top = `${top}px`;
+    this.#box.style.width = `${frame.width}px`;
+    this.#box.style.height = `${frame.height}px`;
+    this.#box.style.transformOrigin = '50% 50%';
+    this.#box.style.transform = `rotate(${frame.rotation || 0}rad)`;
   }
 
   #finishTransform(gesture) {
@@ -742,14 +876,16 @@ export class AnnotateSelection {
     }
     const preview =
       gesture.preview || this.#computeTransformPreview(gesture, gesture.currentX, gesture.currentY);
-    const original = gesture.originalRect;
+    const original = gesture.originalFrame;
     let changed = false;
-    if (preview.kind === 'move') changed = Math.hypot(preview.dx, preview.dy) > 0.75;
+    if (preview.kind === 'move') {
+      changed = Math.hypot(preview.target.cx - original.cx, preview.target.cy - original.cy) > 0.75;
+    }
     else if (preview.kind === 'rotate') changed = Math.abs(preview.angle) > 0.002;
     else
       changed =
-        Math.abs(preview.rect.width - original.width) > 0.5 ||
-        Math.abs(preview.rect.height - original.height) > 0.5;
+        Math.abs(preview.target.width - original.width) > 0.5 ||
+        Math.abs(preview.target.height - original.height) > 0.5;
 
     this.#gesture = null;
     try {
@@ -770,11 +906,26 @@ export class AnnotateSelection {
 
     const changes = [];
     const layer = gesture.layer;
+    const isResize = preview.kind === 'resize';
+    const widthScale = isResize
+      ? gesture.mode === 'resize-ratio'
+        ? preview.sx
+        : Math.sqrt(Math.max(0.0001, preview.sx * preview.sy))
+      : 1;
     for (const stroke of gesture.strokes) {
       const before = gesture.snapshots.get(stroke.id);
       if (!before) continue;
       const mapped = this.#transformPdfPoints(before.points, layer, preview, original);
       const after = { ...before, points: mapped };
+      if (isResize) {
+        const tool = stroke.tool === 'highlighter' ? 'highlighter' : 'pen';
+        after.width = scaledStrokeWidth(
+          before.width,
+          tool,
+          widthScale,
+          this.#annotator.getWidthLimits(tool)
+        );
+      }
       changes.push({ stroke, before, after });
     }
     if (!changes.length) {
@@ -792,34 +943,31 @@ export class AnnotateSelection {
     } finally {
       this.#internal = false;
     }
-    this.#box && this.#resetBoxTransform(original);
+    this.#frame = { ...preview.target };
+    this.#tightenSelectionFrame();
     this.#refreshVisual();
     this.#syncInteractionBusy();
   }
 
-  #transformPdfPoints(pdfPoints, layer, preview, baseRect = null) {
+  #transformPdfPoints(pdfPoints, layer, preview, baseFrame) {
+    const baseAngle = baseFrame.rotation || 0;
+    const baseCos = Math.cos(baseAngle);
+    const baseSin = Math.sin(baseAngle);
+    const target = preview.target;
+    const targetAngle = target.rotation || 0;
+    const targetCos = Math.cos(targetAngle);
+    const targetSin = Math.sin(targetAngle);
     return pdfPoints.map((point) => {
       const [cssX, cssY] = layer.toCss(point.x, point.y);
-      let x = cssX;
-      let y = cssY;
-      if (preview.kind === 'move') {
-        x += preview.dx;
-        y += preview.dy;
-      } else if (preview.kind === 'resize') {
-        const rect = preview.rect;
-        const base = baseRect;
-        if (base) {
-          x = rect.x + (cssX - base.x) * preview.sx;
-          y = rect.y + (cssY - base.y) * preview.sy;
-        }
-      } else if (preview.kind === 'rotate') {
-        const dx = x - preview.cx;
-        const dy = y - preview.cy;
-        const cos = Math.cos(preview.angle);
-        const sin = Math.sin(preview.angle);
-        x = preview.cx + dx * cos - dy * sin;
-        y = preview.cy + dx * sin + dy * cos;
-      }
+      const dx = cssX - baseFrame.cx;
+      const dy = cssY - baseFrame.cy;
+      // 转换到“以选区中心为原点、去除当前旋转”的局部坐标
+      const localX = baseCos * dx + baseSin * dy;
+      const localY = -baseSin * dx + baseCos * dy;
+      const scaledX = localX * preview.sx;
+      const scaledY = localY * preview.sy;
+      const x = target.cx + targetCos * scaledX - targetSin * scaledY;
+      const y = target.cy + targetSin * scaledX + targetCos * scaledY;
       const next = layer.cssToPdfPoint(x, y);
       return next ? { x: next[0], y: next[1] } : { x: point.x, y: point.y };
     });
@@ -833,11 +981,9 @@ export class AnnotateSelection {
     );
   }
 
-  /** 普通笔迹的透明度支持 0.05~1；荧光笔继续遵循 config.json 的 opacity 区间 */
-  #getOpacityLimits(group) {
-    return group === 'pen'
-      ? { min: 0.05, max: 1, step: 0.05 }
-      : this.#annotator.getLimits().opacity;
+  /** 透明度调整仅限荧光笔，范围继续由 config.json 的 opacity 区间控制 */
+  #getOpacityLimits() {
+    return this.#annotator.getLimits().opacity;
   }
 
   #normalizeStyleValue(group, prop, value) {
@@ -851,7 +997,8 @@ export class AnnotateSelection {
       return clamp(numeric, limits.min, limits.max);
     }
     if (prop === 'opacity') {
-      const limits = this.#getOpacityLimits(group);
+      if (group !== 'highlighter') return null;
+      const limits = this.#getOpacityLimits();
       return clamp(numeric, limits.min, limits.max);
     }
     return null;
@@ -913,6 +1060,7 @@ export class AnnotateSelection {
     } finally {
       this.#internal = false;
     }
+    this.#tightenSelectionFrame();
     this.#refreshVisual();
   }
 
@@ -986,16 +1134,16 @@ export class AnnotateSelection {
   #cloneSelection() {
     const layer = this.#resolveLayer();
     if (!layer) return;
+    const frame = this.#getSelectionFrame();
+    if (!frame) return;
     const strokes = [...this.#selected];
     const offsetCss = 16;
+    const target = { ...frame, cx: frame.cx + offsetCss, cy: frame.cy + offsetCss };
+    const preview = { kind: 'move', dx: offsetCss, dy: offsetCss, sx: 1, sy: 1, target };
     const clones = strokes.map((stroke) => ({
       ...stroke,
       id: createStrokeId(),
-      points: this.#transformPdfPoints(stroke.points, layer, {
-        kind: 'move',
-        dx: offsetCss,
-        dy: offsetCss,
-      }),
+      points: this.#transformPdfPoints(stroke.points, layer, preview, frame),
     }));
     const command = new AddStrokesCommand({ pageIndex: this.#pageIndex, strokes: clones });
     this.#internal = true;
@@ -1005,6 +1153,7 @@ export class AnnotateSelection {
       this.#internal = false;
     }
     this.#selected = new Set(clones);
+    this.#frame = { ...target };
     this.#transformMode = null;
     this.#sortSelectedByPageOrder();
     this.#refreshVisual();
@@ -1052,6 +1201,7 @@ export class AnnotateSelection {
     }
     const command = new EraseStrokesCommand({ pageIndex: this.#pageIndex, entries });
     this.#selected.clear();
+    this.#frame = null;
     this.#pageIndex = -1;
     this.#layer = null;
     this.#transformMode = null;
@@ -1070,10 +1220,10 @@ export class AnnotateSelection {
   #mirrorSelection(axis) {
     const layer = this.#resolveLayer();
     if (!layer) return;
-    const box = this.#getSelectionRect();
-    if (!box) return;
-    const centerX = box.x + box.width / 2;
-    const centerY = box.y + box.height / 2;
+    const frame = this.#getSelectionFrame();
+    if (!frame) return;
+    const cos = Math.cos(frame.rotation || 0);
+    const sin = Math.sin(frame.rotation || 0);
     const targets = [...this.#selected];
     const beforeById = new Map(targets.map((stroke) => [stroke.id, captureStrokeSnapshot(stroke)]));
     const changes = [];
@@ -1082,10 +1232,16 @@ export class AnnotateSelection {
       const after = {
         ...before,
         points: before.points.map((point) => {
-          let [cssX, cssY] = layer.toCss(point.x, point.y);
-          if (axis === 'horizontal') cssX = centerX * 2 - cssX;
-          else cssY = centerY * 2 - cssY;
-          const pdf = layer.cssToPdfPoint(cssX, cssY);
+          const [cssX, cssY] = layer.toCss(point.x, point.y);
+          const dx = cssX - frame.cx;
+          const dy = cssY - frame.cy;
+          let localX = cos * dx + sin * dy;
+          let localY = -sin * dx + cos * dy;
+          if (axis === 'horizontal') localX = -localX;
+          else localY = -localY;
+          const cssNextX = frame.cx + cos * localX - sin * localY;
+          const cssNextY = frame.cy + sin * localX + cos * localY;
+          const pdf = layer.cssToPdfPoint(cssNextX, cssNextY);
           return pdf ? { x: pdf[0], y: pdf[1] } : { ...point };
         }),
       };
@@ -1100,6 +1256,7 @@ export class AnnotateSelection {
     } finally {
       this.#internal = false;
     }
+    this.#tightenSelectionFrame();
     this.#refreshVisual();
   }
 
@@ -1160,17 +1317,18 @@ export class AnnotateSelection {
       this.#hideMenu();
       return;
     }
-    const rect = this.#getSelectionRect();
-    if (!rect) return;
+    const frame = this.#getSelectionFrame();
+    if (!frame) return;
     this.#root.classList.remove('is-empty');
-    this.#resetBoxTransform(rect);
+    this.#resetBoxTransform(frame);
     this.#renderHandles();
     this.#redrawSelectionOverlay();
     this.#updateMenuState();
     this.#layoutMenu();
   }
 
-  #getSelectionRect() {
+  #getSelectionFrame() {
+    if (this.#frame) return this.#frame;
     const layer = this.#layer || this.#annotator.getLayerForPage(this.#pageIndex);
     if (!layer?.ready || !this.#selected.size) return null;
     let minX = Infinity;
@@ -1185,12 +1343,74 @@ export class AnnotateSelection {
       if (box.y + box.height > maxY) maxY = box.y + box.height;
     }
     if (!Number.isFinite(minX)) return null;
-    return {
+    this.#frame = frameFromAxisRect({
       x: minX - SELECTION_PAD_CSS,
       y: minY - SELECTION_PAD_CSS,
       width: maxX - minX + SELECTION_PAD_CSS * 2,
       height: maxY - minY + SELECTION_PAD_CSS * 2,
+    });
+    return this.#frame;
+  }
+
+  /** 实际页面 CSS 坐标 → 当前选区局部坐标（以选区中心为原点，去除选区旋转） */
+  #toFrameLocal(cssX, cssY, frame) {
+    const cos = Math.cos(frame.rotation || 0);
+    const sin = Math.sin(frame.rotation || 0);
+    const dx = cssX - frame.cx;
+    const dy = cssY - frame.cy;
+    return { x: cos * dx + sin * dy, y: -sin * dx + cos * dy };
+  }
+
+  /**
+   * 按当前选区方向重新计算贴合笔迹的外接框。
+   * 位置、缩放、样式变化后都调用它；rotation 保持不变，因此旋转后的选框不会跳回横平竖直。
+   */
+  #tightenSelectionFrame() {
+    if (!this.#frame || !this.#selected.size) return;
+    const layer = this.#layer || this.#annotator.getLayerForPage(this.#pageIndex);
+    if (!layer?.ready) return;
+    const frame = this.#frame;
+    const rotation = frame.rotation || 0;
+    const cos = Math.cos(rotation);
+    const sin = Math.sin(rotation);
+    let minX = Infinity;
+    let minY = Infinity;
+    let maxX = -Infinity;
+    let maxY = -Infinity;
+    for (const stroke of this.#selected) {
+      const box = layer.pdfBoxToCssRect(computeStrokeBBox(stroke), 0);
+      for (const [px, py] of [
+        [box.x, box.y],
+        [box.x + box.width, box.y],
+        [box.x + box.width, box.y + box.height],
+        [box.x, box.y + box.height],
+      ]) {
+        const dx = px - frame.cx;
+        const dy = py - frame.cy;
+        const localX = cos * dx + sin * dy;
+        const localY = -sin * dx + cos * dy;
+        if (localX < minX) minX = localX;
+        if (localY < minY) minY = localY;
+        if (localX > maxX) maxX = localX;
+        if (localY > maxY) maxY = localY;
+      }
+    }
+    if (!Number.isFinite(minX)) return;
+    const offsetX = (minX + maxX) / 2;
+    const offsetY = (minY + maxY) / 2;
+    this.#frame = {
+      cx: frame.cx + cos * offsetX - sin * offsetY,
+      cy: frame.cy + sin * offsetX + cos * offsetY,
+      width: maxX - minX + SELECTION_PAD_CSS * 2,
+      height: maxY - minY + SELECTION_PAD_CSS * 2,
+      rotation,
     };
+  }
+
+  /** 当前定向框的轴对齐外接矩形（用于浮层避让 / 调试状态） */
+  #getSelectionRect() {
+    const frame = this.#getSelectionFrame();
+    return frame ? axisRectOfFrame(frame) : null;
   }
 
   #renderHandles() {
@@ -1226,20 +1446,24 @@ export class AnnotateSelection {
     const canvas = this.#canvas;
     const ctx = this.#ctx || (canvas ? canvas.getContext('2d') : null);
     if (!layer?.viewport || !canvas || !ctx) return;
-    const rect = this.#getSelectionRect();
-    if (!rect) return;
+    const frame = this.#getSelectionFrame();
+    if (!frame) return;
     const deviceDpr = window.devicePixelRatio || 1;
-    const budgetDpr = Math.sqrt(MAX_OVERLAY_PIXELS / Math.max(1, rect.width * rect.height));
+    const budgetDpr = Math.sqrt(MAX_OVERLAY_PIXELS / Math.max(1, frame.width * frame.height));
     const dpr = clamp(Math.min(deviceDpr, 2.5, budgetDpr), 0.25, 2.5);
-    const pixelWidth = Math.max(1, Math.round(rect.width * dpr));
-    const pixelHeight = Math.max(1, Math.round(rect.height * dpr));
+    const pixelWidth = Math.max(1, Math.round(frame.width * dpr));
+    const pixelHeight = Math.max(1, Math.round(frame.height * dpr));
     if (canvas.width !== pixelWidth) canvas.width = pixelWidth;
     if (canvas.height !== pixelHeight) canvas.height = pixelHeight;
     this.#ctx = ctx;
     const zoom = layer.zoom;
     const toCss = (x, y) => layer.toCss(x, y);
-    ctx.setTransform(pixelWidth / rect.width, 0, 0, pixelHeight / rect.height, -rect.x * (pixelWidth / rect.width), -rect.y * (pixelHeight / rect.height));
-    ctx.clearRect(rect.x, rect.y, rect.width, rect.height);
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
+    ctx.clearRect(0, 0, pixelWidth, pixelHeight);
+    ctx.setTransform(pixelWidth / frame.width, 0, 0, pixelHeight / frame.height, 0, 0);
+    ctx.translate(frame.width / 2, frame.height / 2);
+    ctx.rotate(-(frame.rotation || 0));
+    ctx.translate(-frame.cx, -frame.cy);
     ctx.globalCompositeOperation = 'source-over';
     ctx.globalAlpha = 1;
     const strokes = [...this.#selected].map((stroke) => this.#previewStrokeFor(stroke));
@@ -1279,44 +1503,52 @@ export class AnnotateSelection {
     if (!this.#menu) return;
     const hasSelection = this.#selected.size > 0;
     if (!hasSelection) {
-      this.#menu.hidden = true;
+      this.#hideMenu();
       return;
     }
     const penCount = this.#getGroupTargets('pen').length;
-    for (const button of this.#menu.querySelectorAll('.selection-menu-item')) {
+    const highlighterCount = this.#getGroupTargets('highlighter').length;
+    for (const button of this.#menu.querySelectorAll('.m-item')) {
       const action = button.dataset.action;
-      button.classList.toggle(
-        'is-active',
-        action === this.#transformMode ||
-          (action === 'resize-ratio' && this.#transformMode === 'resize-ratio') ||
-          (action === 'resize-free' && this.#transformMode === 'resize-free') ||
-          (action === 'rotate' && this.#transformMode === 'rotate')
-      );
-      button.setAttribute('aria-pressed', button.classList.contains('is-active') ? 'true' : 'false');
+      const active =
+        (action === 'resize-ratio' ||
+          action === 'resize-free' ||
+          action === 'rotate') &&
+        action === this.#transformMode;
+      button.setAttribute('aria-pressed', active ? 'true' : 'false');
+      button.classList.toggle('pressed', active);
       if (action === 'toggle-dash') button.disabled = penCount === 0;
+      if (action === 'opacity') button.disabled = highlighterCount === 0;
     }
     this.#syncStylePopoverAvailability();
   }
 
   #hideMenu() {
-    if (this.#menu) this.#menu.hidden = true;
+    this.#menu?.classList.remove('open');
   }
 
   #layoutMenu() {
     if (!this.#menu || !this.#selected.size || !this.#box || !this.#layer) return;
     if (this.#gesture) {
-      this.#menu.hidden = true;
+      this.#hideMenu();
       return;
     }
-    this.#menu.hidden = false;
-    this.#menu.style.visibility = 'hidden';
     const menu = this.#menu;
-    const maxWidth = Math.max(200, Math.min(780, window.innerWidth - MENU_MARGIN * 2));
-    menu.style.maxWidth = `${maxWidth}px`;
-    // 先触发一次布局测量，再决定放在选区下方/上方/左右，以及是否需要夹回视口。
-    const width = Math.max(1, menu.offsetWidth || Math.min(menu.scrollWidth, maxWidth));
+    const compact = window.innerWidth < 560;
+    const width = Math.max(
+      220,
+      Math.min(compact ? 300 : 420, window.innerWidth - MENU_MARGIN * 2)
+    );
+    menu.style.width = `${width}px`;
+    menu.style.maxWidth = `${window.innerWidth - MENU_MARGIN * 2}px`;
+    menu.style.gridTemplateColumns = compact ? 'minmax(0, 1fr)' : 'repeat(2, minmax(0, 1fr))';
+    menu.style.right = 'auto';
+    menu.style.bottom = 'auto';
+    menu.style.left = '0px';
+    menu.style.top = '0px';
+    menu.style.visibility = 'hidden';
+    menu.classList.add('open');
     const height = menu.offsetHeight;
-    const layerRect = this.#layer.surface.getBoundingClientRect();
     const selectionRect = this.#box.getBoundingClientRect();
     const box = {
       left: selectionRect.left,
@@ -1363,27 +1595,20 @@ export class AnnotateSelection {
       const belowFits = belowTop + height <= safeBottom;
       const aboveFits = aboveTop >= safeTop;
       if (belowFits || (!aboveFits && box.bottom <= (safeTop + safeBottom) / 2)) {
-        chosen = { left: clampX(box.left + box.width / 2 - width / 2), top: clamp(belowTop, safeTop, Math.max(safeTop, safeBottom - height)) };
+        chosen = {
+          left: clampX(box.left + box.width / 2 - width / 2),
+          top: clamp(belowTop, safeTop, Math.max(safeTop, safeBottom - height)),
+        };
       } else {
-        chosen = { left: clampX(box.left + box.width / 2 - width / 2), top: clamp(aboveTop, safeTop, Math.max(safeTop, safeBottom - height)) };
+        chosen = {
+          left: clampX(box.left + box.width / 2 - width / 2),
+          top: clamp(aboveTop, safeTop, Math.max(safeTop, safeBottom - height)),
+        };
       }
     }
     menu.style.left = `${Math.round(chosen.left)}px`;
     menu.style.top = `${Math.round(chosen.top)}px`;
     menu.style.visibility = 'visible';
-    // 多行换行后，行首不显示竖线分隔符。
-    const items = [...menu.querySelectorAll('.selection-menu-item')];
-    const rowTops = new Map();
-    let previousTop = null;
-    for (const item of items) {
-      item.classList.remove('is-row-start');
-      const top = Math.round(item.offsetTop);
-      if (previousTop !== null && top !== previousTop) item.classList.add('is-row-start');
-      rowTops.set(top, true);
-      previousTop = top;
-    }
-    // 保留选区与 layer 局部引用，防止未使用告警与后续需要时复用
-    void layerRect;
   }
 
   #scheduleMenuLayout() {
@@ -1398,19 +1623,42 @@ export class AnnotateSelection {
 
   #buildMenu() {
     const menu = document.createElement('div');
-    menu.className = 'selection-menu';
+    // 直接复用现有“更多”菜单的外观、悬停/按压动画与深浅主题变量。
+    menu.className = 'more-menu top-menu';
+    menu.id = 'selectionActionMenu';
     menu.setAttribute('role', 'toolbar');
     menu.setAttribute('aria-label', '选区操作');
-    menu.hidden = true;
     for (const item of MENU_ITEMS) {
       const button = document.createElement('button');
       button.type = 'button';
-      button.className = `selection-menu-item${item.danger ? ' is-danger' : ''}`;
+      button.className = 'm-item';
+      if (item.danger) button.style.color = '#ff453a';
       button.dataset.action = item.action;
-      button.textContent = item.label;
       button.title = item.title;
       button.setAttribute('aria-pressed', 'false');
-      button.addEventListener('pointerdown', (event) => event.stopPropagation());
+      const icon = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+      icon.setAttribute('viewBox', '0 0 24 24');
+      icon.setAttribute('fill', 'none');
+      icon.setAttribute('stroke', 'currentColor');
+      icon.setAttribute('stroke-width', '2');
+      icon.setAttribute('stroke-linecap', 'round');
+      icon.setAttribute('stroke-linejoin', 'round');
+      icon.setAttribute('aria-hidden', 'true');
+      icon.innerHTML = item.icon || '';
+      const label = document.createElement('span');
+      label.textContent = item.label;
+      button.append(icon, label);
+      button.addEventListener('pointerdown', (event) => {
+        event.stopPropagation();
+        button.classList.add('pressed');
+      });
+      const release = () => {
+        window.setTimeout(() => {
+          if (button.getAttribute('aria-pressed') !== 'true') button.classList.remove('pressed');
+        }, 100);
+      };
+      button.addEventListener('pointerup', release);
+      button.addEventListener('pointercancel', release);
       button.addEventListener('click', (event) => {
         event.preventDefault();
         event.stopPropagation();
@@ -1426,8 +1674,9 @@ export class AnnotateSelection {
 
   #buildStylePopover() {
     const popover = document.createElement('div');
-    popover.className = 'selection-style-popover';
-    popover.hidden = true;
+    // 样式菜单直接复用现有底部设置面板的 .panel / .p-head / .row / .seg / .swatches 样式
+    popover.className = 'panel selection-style-panel';
+    popover.id = 'selectionStylePanel';
     popover.setAttribute('role', 'dialog');
     popover.setAttribute('aria-label', '批量调整选中笔画样式');
 
@@ -1454,83 +1703,91 @@ export class AnnotateSelection {
   }
 
   /** 每种样式使用独立菜单；笔迹/荧光笔通过标签页切换，只显示当前标签页的控件 */
+  /** 每种样式使用独立菜单；笔迹/荧光笔用标签页切换，直接复用现有 .panel/.seg/.swatches 样式 */
   #renderStylePopoverContent() {
     const popover = this.#popover;
     if (!popover) return;
     const prop = this.#popoverTarget;
     const labels = { color: '更改颜色', width: '更改粗细', opacity: '更改透明度' };
-    const group = this.#popoverGroup;
+    const group = prop === 'opacity' ? 'highlighter' : this.#popoverGroup;
+    this.#popoverGroup = group;
     popover.dataset.target = prop;
 
     const head = document.createElement('div');
-    head.className = 'selection-style-head';
+    head.className = 'p-head';
     const title = document.createElement('span');
+    title.className = 'p-title';
     title.textContent = labels[prop] || '批量样式';
     const close = document.createElement('button');
     close.type = 'button';
-    close.className = 'selection-style-close';
-    close.textContent = '×';
+    close.className = 'p-close';
     close.setAttribute('aria-label', '关闭样式菜单');
+    close.innerHTML =
+      '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round"><path d="M18 6L6 18M6 6l12 12"/></svg>';
     close.addEventListener('click', () => this.#closeStylePopover({ commit: true }));
     head.append(title, close);
 
-    const tabs = document.createElement('div');
-    tabs.className = 'selection-style-tabs';
-    tabs.setAttribute('role', 'tablist');
-    tabs.setAttribute('aria-label', '笔画类型');
+    const body = document.createElement('div');
+    body.className = 'p-body show';
+    const tabsRow = document.createElement('div');
+    tabsRow.className = 'row';
+    tabsRow.style.marginTop = '0';
+    const seg = document.createElement('div');
+    seg.className = 'seg';
+    seg.setAttribute('role', 'tablist');
+    seg.setAttribute('aria-label', '笔画类型');
+    const indicator = document.createElement('div');
+    indicator.className = 'seg-ind';
+    seg.appendChild(indicator);
     for (const tabGroup of ['pen', 'highlighter']) {
       const targets = this.#getGroupTargets(tabGroup);
       const tab = document.createElement('button');
       tab.type = 'button';
-      tab.className = `selection-style-tab${tabGroup === group ? ' is-active' : ''}`;
-      tab.dataset.styleTab = tabGroup;
+      tab.dataset.tabGroup = tabGroup;
+      tab.textContent = `${tabGroup === 'pen' ? '笔迹' : '荧光笔'} ${targets.length}`;
+      tab.classList.toggle('on', tabGroup === group);
       tab.setAttribute('role', 'tab');
       tab.setAttribute('aria-selected', tabGroup === group ? 'true' : 'false');
-      const name = document.createElement('span');
-      name.textContent = tabGroup === 'pen' ? '笔迹' : '荧光笔';
-      const count = document.createElement('span');
-      count.className = 'selection-style-count';
-      count.dataset.tabCount = tabGroup;
-      count.textContent = String(targets.length);
-      tab.append(name, count);
+      if (prop === 'opacity' && tabGroup === 'pen') {
+        tab.disabled = true;
+        tab.title = '透明度仅支持荧光笔';
+      }
       tab.addEventListener('click', () => {
-        if (this.#popoverGroup === tabGroup) return;
+        if (tab.disabled || this.#popoverGroup === tabGroup) return;
         if (this.#stylePreview) this.#commitStylePreview();
         this.#popoverGroup = tabGroup;
         this.#renderStylePopoverContent();
         this.#syncStylePopoverAvailability();
         this.#syncStylePopoverValues();
-        const anchor = this.#menu?.querySelector(
-          `.selection-menu-item[data-action="${this.#popoverTarget}"]`
-        );
-        if (anchor) this.#layoutStylePopover(anchor);
       });
-      tabs.appendChild(tab);
+      seg.appendChild(tab);
     }
+    tabsRow.appendChild(seg);
+    body.appendChild(tabsRow);
 
-    const content = document.createElement('div');
-    content.className = 'selection-style-content';
     const targets = this.#getGroupTargets(group);
     if (!targets.length) {
-      const empty = document.createElement('div');
-      empty.className = 'selection-style-empty';
-      empty.textContent = group === 'pen' ? '当前选区没有普通笔迹' : '当前选区没有荧光笔';
-      content.appendChild(empty);
+      const hint = document.createElement('p');
+      hint.className = 'hint';
+      hint.textContent = group === 'pen' ? '当前选区没有普通笔迹' : '当前选区没有荧光笔';
+      body.appendChild(hint);
     } else if (prop === 'color') {
       const row = document.createElement('div');
-      row.className = 'selection-style-row selection-style-color-row';
-      const paletteLabel = document.createElement('span');
-      paletteLabel.textContent = '预设';
+      row.className = 'row';
+      const label = document.createElement('span');
+      label.className = 'lbl';
+      label.textContent = '颜色';
       const swatches = document.createElement('div');
-      swatches.className = 'selection-color-swatches';
+      swatches.className = 'swatches';
       const palette = this.#annotator.getColorPalettes?.()?.[group] || [];
       for (const color of palette) {
         const swatch = document.createElement('button');
         swatch.type = 'button';
-        swatch.className = 'selection-swatch';
+        swatch.className = 'sw';
         swatch.dataset.group = group;
         swatch.dataset.color = color;
         swatch.style.background = color;
+        swatch.style.setProperty('--sw-color', color);
         swatch.title = color;
         swatch.setAttribute('aria-label', `${group === 'pen' ? '笔迹' : '荧光笔'}颜色 ${color}`);
         swatch.addEventListener('click', () => {
@@ -1540,99 +1797,135 @@ export class AnnotateSelection {
         });
         swatches.appendChild(swatch);
       }
-      const customRow = document.createElement('label');
-      customRow.className = 'selection-color-custom';
-      const customLabel = document.createElement('span');
-      customLabel.textContent = '自定义';
-      const custom = document.createElement('input');
-      custom.type = 'color';
-      custom.className = 'selection-color-input';
-      custom.dataset.group = group;
-      custom.dataset.prop = 'color';
+      const custom = document.createElement('button');
+      custom.type = 'button';
+      custom.className = 'sw sw-custom';
+      custom.dataset.customColor = group;
       custom.title = '自定义颜色';
-      customRow.append(customLabel, custom);
-      row.append(paletteLabel, swatches, customRow);
-      content.appendChild(row);
+      custom.setAttribute('aria-label', '自定义颜色');
+      custom.innerHTML = '<span class="sw-glyph" aria-hidden="true"></span>';
+      custom.addEventListener('click', () => {
+        const current = this.#currentStyleValue(group, 'color') || (group === 'highlighter' ? '#facc15' : '#111111');
+        this.#closeStylePopover({ commit: true });
+        this.#requestColorPicker(group, current);
+      });
+      swatches.appendChild(custom);
+      row.append(label, swatches);
+      body.appendChild(row);
     } else {
       const row = document.createElement('label');
-      row.className = 'selection-style-row';
-      row.dataset.prop = prop;
-      row.dataset.group = group;
+      row.className = 'row';
       const label = document.createElement('span');
+      label.className = 'lbl';
       label.textContent = prop === 'width' ? '粗细' : '透明度';
       const input = document.createElement('input');
       input.type = 'range';
       input.dataset.group = group;
       input.dataset.prop = prop;
       const limits =
-        prop === 'width' ? this.#annotator.getWidthLimits(group) : this.#getOpacityLimits(group);
+        prop === 'width' ? this.#annotator.getWidthLimits(group) : this.#getOpacityLimits();
       input.min = String(limits.min);
       input.max = String(limits.max);
       input.step = String(limits.step);
-      const output = document.createElement('output');
-      output.dataset.output = `${group}:${prop}`;
-      row.append(label, input, output);
-      content.appendChild(row);
+      const val = document.createElement('span');
+      val.className = 'val';
+      val.dataset.value = `${group}:${prop}`;
+      row.append(label, input, val);
+      body.appendChild(row);
     }
-    popover.replaceChildren(head, tabs, content);
+    popover.replaceChildren(head, body);
+    this.#syncStylePopoverValues();
+    this.#layoutStyleSegment();
+  }
+
+  #currentStyleValue(group, prop) {
+    const targets = this.#getGroupTargets(group);
+    if (!targets.length) return null;
+    const preview =
+      this.#stylePreview && this.#stylePreview.group === group && this.#stylePreview.prop === prop
+        ? this.#stylePreview
+        : null;
+    return (
+      preview?.value ??
+      targets[0][prop] ??
+      (prop === 'opacity' ? 0.4 : prop === 'color' ? '#111111' : 2)
+    );
+  }
+
+  #layoutStyleSegment() {
+    const popover = this.#popover;
+    const seg = popover?.querySelector('.seg');
+    if (!seg) return;
+    const indicator = seg.querySelector('.seg-ind');
+    const buttons = [...seg.querySelectorAll('button')];
+    const index = Math.max(0, buttons.findIndex((button) => button.classList.contains('on')));
+    const width = (seg.clientWidth - 4) / Math.max(1, buttons.length);
+    if (width <= 0 || !indicator) return;
+    indicator.style.width = `${width}px`;
+    indicator.style.transform = `translateX(${index * width}px)`;
+  }
+
+  #requestColorPicker(group, color) {
+    // 复用现有自定义颜色选择器（#color-picker-dialog），选完后回调只作用于当前选中类型的笔画
+    window.dispatchEvent(
+      new CustomEvent('wutong:selection-pick-color', {
+        detail: {
+          group,
+          color,
+          onPick: (hex) => {
+            this.#previewStyleValue(group, 'color', hex);
+            this.#commitStylePreview();
+          },
+        },
+      })
+    );
   }
 
   #openStylePopover(prop) {
     if (this.#stylePreview) this.#commitStylePreview();
     this.#popoverTarget = prop;
     const popover = this.#popover;
-    const anchor = this.#menu?.querySelector(`.selection-menu-item[data-action="${prop}"]`);
-    if (!popover || !anchor) return;
+    if (!popover) return;
     const penCount = this.#getGroupTargets('pen').length;
     const highlighterCount = this.#getGroupTargets('highlighter').length;
-    this.#popoverGroup =
-      this.#popoverGroup === 'highlighter' && highlighterCount
-        ? 'highlighter'
-        : penCount
-          ? 'pen'
-          : highlighterCount
-            ? 'highlighter'
-            : 'pen';
-    popover.hidden = false;
+    if (prop === 'opacity') {
+      this.#popoverGroup = 'highlighter';
+    } else if (this.#popoverGroup === 'highlighter' && highlighterCount) {
+      this.#popoverGroup = 'highlighter';
+    } else if (penCount) {
+      this.#popoverGroup = 'pen';
+    } else if (highlighterCount) {
+      this.#popoverGroup = 'highlighter';
+    } else {
+      this.#popoverGroup = 'pen';
+    }
+    this.#hideMenu();
+    popover.classList.add('open');
     this.#renderStylePopoverContent();
     this.#syncStylePopoverAvailability();
     this.#syncStylePopoverValues();
-    this.#layoutStylePopover(anchor);
   }
 
   #closeStylePopover({ commit = false } = {}) {
-    if (!this.#popover || this.#popover.hidden) {
+    const popover = this.#popover;
+    if (!popover || !popover.classList.contains('open')) {
       if (commit) this.#commitStylePreview();
       return;
     }
     if (commit) this.#commitStylePreview();
-    this.#popover.hidden = true;
-  }
-
-  #layoutStylePopover(anchor) {
-    const popover = this.#popover;
-    if (!popover || popover.hidden) return;
-    popover.style.visibility = 'hidden';
-    const width = popover.offsetWidth;
-    const height = popover.offsetHeight;
-    const rect = anchor.getBoundingClientRect();
-    let left = rect.left + rect.width / 2 - width / 2;
-    left = clamp(left, MENU_MARGIN, window.innerWidth - width - MENU_MARGIN);
-    let top = rect.bottom + 8;
-    if (top + height > window.innerHeight - MENU_MARGIN) top = rect.top - height - 8;
-    top = Math.max(MENU_MARGIN, top);
-    popover.style.left = `${Math.round(left)}px`;
-    popover.style.top = `${Math.round(top)}px`;
-    popover.style.visibility = 'visible';
+    popover.classList.remove('open');
+    if (this.#selected.size && !this.#gesture) this.#layoutMenu();
   }
 
   #syncStylePopoverAvailability() {
-    if (!this.#popover) return;
+    const popover = this.#popover;
+    if (!popover) return;
     for (const group of ['pen', 'highlighter']) {
       const targets = this.#getGroupTargets(group);
-      const count = this.#popover.querySelector(`[data-tab-count="${group}"]`);
-      if (count) count.textContent = String(targets.length);
+      const tab = popover.querySelector(`[data-tab-group="${group}"]`);
+      if (tab) tab.textContent = `${group === 'pen' ? '笔迹' : '荧光笔'} ${targets.length}`;
     }
+    this.#layoutStyleSegment();
   }
 
   #syncStylePopoverValues() {
@@ -1642,34 +1935,29 @@ export class AnnotateSelection {
     const prop = this.#popoverTarget;
     const targets = this.#getGroupTargets(group);
     if (!targets.length) return;
-    const first = targets[0];
-    const preview =
-      this.#stylePreview && this.#stylePreview.group === group && this.#stylePreview.prop === prop
-        ? this.#stylePreview
-        : null;
-    const value =
-      preview?.value ??
-      first[prop] ??
-      (prop === 'opacity' ? 1 : prop === 'color' ? '#111111' : 2);
+    const value = this.#currentStyleValue(group, prop);
     for (const input of popover.querySelectorAll(`input[data-group="${group}"]`)) {
-      if (prop === 'color') {
-        if (document.activeElement !== input) input.value = String(value).toLowerCase();
-      } else if (document.activeElement !== input) {
-        input.value = String(value);
-      }
+      if (document.activeElement !== input) input.value = String(value);
     }
-    const output = popover.querySelector(`output[data-output="${group}:${prop}"]`);
+    const output = popover.querySelector(`[data-value="${group}:${prop}"]`);
     if (output) {
       output.textContent =
         prop === 'opacity' ? Number(value).toFixed(2) : formatNumber(Number(value));
     }
     if (prop === 'color') {
       const activeColor = String(value).toLowerCase();
-      for (const swatch of popover.querySelectorAll(`.selection-swatch[data-group="${group}"]`)) {
-        swatch.classList.toggle(
-          'is-active',
-          String(swatch.dataset.color).toLowerCase() === activeColor
-        );
+      const palette = this.#annotator.getColorPalettes?.()?.[group] || [];
+      let matchedPreset = false;
+      for (const swatch of popover.querySelectorAll(`.sw[data-color]`)) {
+        if (swatch.dataset.group !== group) continue;
+        const active = String(swatch.dataset.color).toLowerCase() === activeColor;
+        if (active) matchedPreset = true;
+        swatch.classList.toggle('on', active);
+      }
+      const custom = popover.querySelector(`.sw-custom[data-custom-color="${group}"]`);
+      if (custom) {
+        custom.style.setProperty('--sw-fill', activeColor);
+        custom.classList.toggle('on', !matchedPreset || !palette.length);
       }
     }
   }
@@ -1688,30 +1976,13 @@ export class AnnotateSelection {
     const target = event.target;
     if (!(target instanceof Node)) return;
     if (this.#menu?.contains(target) || this.#popover?.contains(target)) return;
-    if (this.#popover && !this.#popover.hidden) this.#closeStylePopover({ commit: true });
+    if (this.#popover?.classList.contains('open')) this.#closeStylePopover({ commit: true });
   };
 
   #onViewportChange = () => {
     if (!this.#selected.size) return;
     this.#scheduleMenuLayout();
-    if (this.#popover && !this.#popover.hidden) {
-      const anchor = this.#menu?.querySelector(
-        `.selection-menu-item[data-action="${this.#popoverTarget}"]`
-      );
-      if (anchor) this.#schedulePopupReposition(anchor);
-    }
   };
-
-  #schedulePopupReposition(anchor) {
-    if (this.#layoutRaf) return;
-    this.#layoutRaf = requestAnimationFrame(() => {
-      this.#layoutRaf = 0;
-      if (this.#selected.size && !this.#gesture) {
-        this.#layoutMenu();
-        this.#layoutStylePopover(anchor);
-      }
-    });
-  }
 
   #onKeyDown = (event) => {
     if (this.#destroyed || this.#annotator.activeTool !== 'select') return;
@@ -1732,7 +2003,7 @@ export class AnnotateSelection {
         this.cancelGesture();
         return;
       }
-      if (this.#stylePreview || (this.#popover && !this.#popover.hidden)) {
+      if (this.#stylePreview || this.#popover?.classList.contains('open')) {
         event.preventDefault();
         this.#cancelStylePreview();
         this.#closeStylePopover({ commit: false });
@@ -1768,6 +2039,7 @@ export class AnnotateSelection {
     if (!list.length) return;
     this.#closeStylePopover({ commit: true });
     this.#selected = new Set(list);
+    this.#frame = null;
     this.#pageIndex = pageIndex;
     this.#layer = layer;
     this.#transformMode = null;

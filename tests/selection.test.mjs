@@ -16,6 +16,7 @@ import {
 import {
   captureStrokeSnapshot,
   applyStrokeSnapshot,
+  scaledStrokeWidth,
 } from '../src/js/core/annotate-selection.js';
 import {
   SELECTION_MODES,
@@ -187,4 +188,13 @@ test('render: 普通笔迹与荧光笔分别使用自己的透明度', () => {
   drawInkStroke(highlighterCtx, { ...base, tool: 'highlighter', opacity: 0.5 }, { toCss: (x, y) => [x, y], zoom: 1 });
   assert.equal(highlighterCtx.strokeAlpha, 0.5);
   assert.equal(highlighterCtx.strokeComposite, 'multiply');
+});
+
+test('resize: 线宽按拖拽比例缩放，并吸附到现有粗细滑块的最小分度', () => {
+  const limits = { min: 0.5, max: 10, step: 0.5 };
+  assert.equal(scaledStrokeWidth(2, 'pen', 1.5, limits), 3);
+  assert.equal(scaledStrokeWidth(3.2, 'pen', 1.1, limits), 3.5);
+  assert.equal(scaledStrokeWidth(9, 'pen', 2, limits), 10);
+  assert.equal(scaledStrokeWidth(1, 'pen', 0.01, limits), 0.5);
+  assert.equal(scaledStrokeWidth(2, 'highlighter', 1.25, { min: 1, max: 40, step: 0.5 }), 2.5);
 });

@@ -1124,7 +1124,7 @@ export function initUiBindings(app) {
     return [(rr + m) * 255, (gg + m) * 255, (bb + m) * 255];
   }
 
-  const cpState = { h: 0, s: 0, v: 0, tool: 'pen', dragging: 0 };
+  const cpState = { h: 0, s: 0, v: 0, tool: 'pen', dragging: 0, onApply: null };
   const cpCanvas = document.getElementById('cpCanvas');
   const cpHue = document.getElementById('cpHue');
   const cpHex = document.getElementById('cpHex');
@@ -1174,10 +1174,18 @@ export function initUiBindings(app) {
     drawColorPicker();
   }
 
-  function showColorPicker(tool, color) {
+  function showColorPicker(tool, color, onApply = null) {
     const dialog = document.getElementById('color-picker-dialog');
     if (!dialog) return;
-    cpState.tool = tool === 'highlighter' ? 'highlighter' : tool === 'guide' ? 'guide' : 'pen';
+    cpState.tool =
+      tool === 'highlighter'
+        ? 'highlighter'
+        : tool === 'guide'
+          ? 'guide'
+          : typeof tool === 'string' && tool.startsWith('selection-')
+            ? tool
+            : 'pen';
+    cpState.onApply = typeof onApply === 'function' ? onApply : null;
     const rgb = hexToRgb(color) || [17, 17, 17];
     const hsv = rgbToHsv(...rgb);
     cpState.h = hsv.h;
@@ -1227,7 +1235,11 @@ export function initUiBindings(app) {
     });
     document.getElementById('cpApply')?.addEventListener('click', () => {
       const hex = cpCurrentHex();
-      if (cpState.tool === 'guide') {
+      if (cpState.onApply) {
+        const apply = cpState.onApply;
+        cpState.onApply = null;
+        apply(hex);
+      } else if (cpState.tool === 'guide') {
         setGuideColor(hex, 'custom');
       } else {
         app.annotator.updateToolSetting(cpState.tool, 'color', hex);
@@ -1239,9 +1251,17 @@ export function initUiBindings(app) {
       showToast(`已设置颜色 ${hex.toUpperCase()}`, 1800, hex);
     });
     document.getElementById('cpCancel')?.addEventListener('click', () => {
+      cpState.onApply = null;
       closeDialogById('color-picker-dialog');
     });
   }
+
+  // 选区样式面板复用同一个自定义颜色选择器；通过回调只修改当前选中类型的笔画颜色。
+  window.addEventListener('wutong:selection-pick-color', (event) => {
+    const detail = event.detail;
+    if (!detail || typeof detail.onPick !== 'function') return;
+    showColorPicker(`selection-${detail.group === 'highlighter' ? 'highlighter' : 'pen'}`, detail.color, detail.onPick);
+  });
 
   let eyedropperTool = null;
   let eyedropperCleanup = null;
@@ -1555,7 +1575,7 @@ export function initUiBindings(app) {
         state.lastTool = activeTool;
         if (ui.panel?.classList.contains('open')) closeToolPanel();
       }
-      const toolIndex = { hand: 0, pen: 1, highlighter: 2, eraser: 3, select: 4 }[activeTool] ?? 1;
+      const toolIndex = { select: 0, hand: 1, pen: 2, highlighter: 3, eraser: 4 }[activeTool] ?? 2;
       ui.dockItems.forEach((item, index) => {
         item.classList.toggle('selected', index === toolIndex);
         item.classList.remove('active');
@@ -2094,8 +2114,8 @@ export function initUiBindings(app) {
   });
 
   /* ---------------- 底部批注工具栏 ---------------- */
-  const PANEL_TITLES = ['多指操作', '笔设置', '荧光笔设置', '擦除设置', '选择设置'];
-  const TOOL_BY_INDEX = ['hand', 'pen', 'highlighter', 'eraser', 'select'];
+  const PANEL_TITLES = ['选择设置', '多指操作', '笔设置', '荧光笔设置', '擦除设置'];
+  const TOOL_BY_INDEX = ['select', 'hand', 'pen', 'highlighter', 'eraser'];
 
   function toolState() {
     return app.annotator.getToolState();
@@ -2142,7 +2162,8 @@ export function initUiBindings(app) {
     event.stopPropagation();
     const index = TOOL_BY_INDEX.indexOf(toolColorHint.dataset.tool);
     hideToolColorHint();
-    if (index === 1 || index === 2) openToolPanel(index);
+    const tool = TOOL_BY_INDEX[index];
+    if (tool === 'pen' || tool === 'highlighter') openToolPanel(index);
   });
   // 其他操作（点画面、滚动、滚轮、按键）立即收起提示；点击提示自身除外
   window.addEventListener('pointerdown', (event) => {
@@ -2340,7 +2361,7 @@ export function initUiBindings(app) {
         }
         // 从别的模式切到笔 / 荧光笔：短暂显示当前颜色小圆（其他切换则收起）
         hideToolColorHint();
-        if (i === 1 || i === 2) showToolColorHint(i);
+        if (tool === 'pen' || tool === 'highlighter') showToolColorHint(i);
       }
     }
 
@@ -2645,10 +2666,10 @@ export function initUiBindings(app) {
   }
 
   const rangeBindings = [
-    { panel: 1, selector: 'input[type=range]', key: 'width', digits: 1 },
     { panel: 2, selector: 'input[type=range]', key: 'width', digits: 1 },
-    { panel: 2, selector: 'input[type=range][data-dec="2"]', key: 'opacity', digits: 2 },
-    { panel: 3, selector: 'input[type=range]', key: 'radius', digits: 0 },
+    { panel: 3, selector: 'input[type=range]', key: 'width', digits: 1 },
+    { panel: 3, selector: 'input[type=range][data-dec="2"]', key: 'opacity', digits: 2 },
+    { panel: 4, selector: 'input[type=range]', key: 'radius', digits: 0 },
   ];
 
   function bindRange(panelIndex, input, key, digits) {
@@ -2709,7 +2730,7 @@ export function initUiBindings(app) {
     const bodyOf = (index) => $(`#panel .p-body[data-p="${index}"]`);
 
     // 手：多指模式
-    const handSeg = $$('.seg button', bodyOf(0));
+    const handSeg = $$('.seg button', bodyOf(1));
     const multiModes = ['multi-draw', 'zoom-pan', 'pan', 'zoom'];
     handSeg.forEach((button, index) => {
       safeOn(button, 'click', () => {
@@ -2719,7 +2740,7 @@ export function initUiBindings(app) {
     });
 
     // 笔：样式 / 模式 / 箭头
-    const penBody = bodyOf(1);
+    const penBody = bodyOf(2);
     const penSegs = $$('.seg', penBody);
     const styles = ['solid', 'dashed', 'dashdot'];
     $$('button', penSegs[0]).forEach((button, index) => {
@@ -2740,10 +2761,10 @@ export function initUiBindings(app) {
       app.annotator.updateToolSetting('pen', 'isArrow', !current);
       syncPanelValues();
     });
-    bindRange(1, $('input[type=range]', penBody), 'width', 1);
+    bindRange(2, $('input[type=range]', penBody), 'width', 1);
 
     // 荧光笔：模式 / 叠放 / 粗细 / 透明度
-    const hiBody = bodyOf(2);
+    const hiBody = bodyOf(3);
     const hiSegs = $$('.seg', hiBody);
     $$('button', hiSegs[0]).forEach((button, index) => {
       safeOn(button, 'click', () => {
@@ -2758,11 +2779,11 @@ export function initUiBindings(app) {
       });
     });
     const hiRanges = $$('input[type=range]', hiBody);
-    bindRange(2, hiRanges[0], 'width', 1);
-    bindRange(2, hiRanges[1], 'opacity', 2);
+    bindRange(3, hiRanges[0], 'width', 1);
+    bindRange(3, hiRanges[1], 'opacity', 2);
 
     // 选择：矩形 / 画圈
-    const selectBody = bodyOf(4);
+    const selectBody = bodyOf(0);
     const selectButtons = $$('.selection-mode-seg button', selectBody);
     selectButtons.forEach((button) => {
       safeOn(button, 'click', () => {
@@ -2772,8 +2793,8 @@ export function initUiBindings(app) {
     });
 
     // 擦除：半径 + 清除整页
-    const eraserBody = bodyOf(3);
-    bindRange(3, $('input[type=range]', eraserBody), 'radius', 0);
+    const eraserBody = bodyOf(4);
+    bindRange(4, $('input[type=range]', eraserBody), 'radius', 0);
     const danger = $('.danger', eraserBody);
     if (danger) {
       const idleText = danger.textContent;
@@ -2813,7 +2834,7 @@ export function initUiBindings(app) {
       if (ui.pTitle) ui.pTitle.textContent = PANEL_TITLES[index];
       $$('#panel .p-body').forEach((el) => el.classList.toggle('show', Number(el.dataset.p) === index));
     }
-    const panelIndex = index >= 0 ? index : 1;
+    const panelIndex = index >= 0 ? index : 2;
     const bodyOf = (i) => $(`#panel .p-body[data-p="${i}"]`);
 
     // segmented 选中态
@@ -2822,20 +2843,20 @@ export function initUiBindings(app) {
       const buttons = [...container.querySelectorAll('button')];
       labels.forEach((active, i) => buttons[i]?.classList.toggle('on', !!active));
     };
-    setSeg(bodyOf(0)?.querySelector('.seg'), [
+    setSeg(bodyOf(1)?.querySelector('.seg'), [
       toolValues.hand.multiTouch === 'multi-draw',
       toolValues.hand.multiTouch === 'zoom-pan',
       toolValues.hand.multiTouch === 'pan',
       toolValues.hand.multiTouch === 'zoom',
     ]);
-    const penSegs = $$('.seg', bodyOf(1));
+    const penSegs = $$('.seg', bodyOf(2));
     setSeg(penSegs[0], ['solid', 'dashed', 'dashdot'].map((s) => toolValues.pen.style === s));
     setSeg(penSegs[1], [toolValues.pen.mode === 'free', toolValues.pen.mode === 'line']);
-    bodyOf(1)?.querySelector('.switch')?.classList.toggle('on', !!toolValues.pen.isArrow);
-    const hiSegs = $$('.seg', bodyOf(2));
+    bodyOf(2)?.querySelector('.switch')?.classList.toggle('on', !!toolValues.pen.isArrow);
+    const hiSegs = $$('.seg', bodyOf(3));
     setSeg(hiSegs[0], [toolValues.highlighter.mode === 'free', toolValues.highlighter.mode === 'line']);
     setSeg(hiSegs[1], [toolValues.highlighter.layerOrder === 'below', toolValues.highlighter.layerOrder === 'above']);
-    setSeg(bodyOf(4)?.querySelector('.selection-mode-seg'), [
+    setSeg(bodyOf(0)?.querySelector('.selection-mode-seg'), [
       toolValues.select?.mode !== 'lasso',
       toolValues.select?.mode === 'lasso',
     ]);
@@ -2844,11 +2865,11 @@ export function initUiBindings(app) {
     const limits = app.annotator.getLimits();
     const widthLimits = app.annotator.getWidthLimits('pen');
     const hiWidthLimits = app.annotator.getWidthLimits('highlighter');
-    configureRange($('input[type=range]', bodyOf(1)), widthLimits, 1);
-    const hiInputs = $$('input[type=range]', bodyOf(2));
+    configureRange($('input[type=range]', bodyOf(2)), widthLimits, 1);
+    const hiInputs = $$('input[type=range]', bodyOf(3));
     configureRange(hiInputs[0], hiWidthLimits, 1);
     configureRange(hiInputs[1], limits.opacity, 2);
-    configureRange($('input[type=range]', bodyOf(3)), limits.radius, 0);
+    configureRange($('input[type=range]', bodyOf(4)), limits.radius, 0);
     // range 值
     const setRange = (input, value, digits) => {
       if (!input) return;
@@ -2856,11 +2877,11 @@ export function initUiBindings(app) {
       const out = input.closest('.row')?.querySelector('.val');
       if (out) out.textContent = Number(value).toFixed(digits);
     };
-    setRange($('input[type=range]', bodyOf(1)), toolValues.pen.width, 1);
-    const hiRanges = $$('input[type=range]', bodyOf(2));
+    setRange($('input[type=range]', bodyOf(2)), toolValues.pen.width, 1);
+    const hiRanges = $$('input[type=range]', bodyOf(3));
     setRange(hiRanges[0], toolValues.highlighter.width, 1);
     setRange(hiRanges[1], toolValues.highlighter.opacity, 2);
-    setRange($('input[type=range]', bodyOf(3)), toolValues.eraser.radius, 0);
+    setRange($('input[type=range]', bodyOf(4)), toolValues.eraser.radius, 0);
 
     // 颜色选中态
     swatchContainers.forEach((box) => {
