@@ -310,7 +310,10 @@ const modeController = new ModeController({
     els.openBtn.disabled = pdfBusy;
     // 底部批注工具栏只在批注模式出现
     annotateToolbar.setEnabled(annotate);
-    if (!annotate) annotator.cancelActiveStroke();
+    if (!annotate) {
+      annotator.cancelActiveStroke();
+      annotator.clearSelection();
+    }
     if (els.deletePageBtn) {
       els.deletePageBtn.disabled = !annotate || viewer.pageCount <= 1;
     }
@@ -322,7 +325,7 @@ const modeController = new ModeController({
     }
     setStatus(
       annotate
-        ? `批注模式（${viewer.pageCount} 页） · 画笔/荧光笔/擦除 · Ctrl+Z 撤销`
+        ? `批注模式（${viewer.pageCount} 页） · 画笔/荧光笔/擦除/选择 · Ctrl+Z 撤销`
         : `共 ${viewer.pageCount} 页`
     );
   },

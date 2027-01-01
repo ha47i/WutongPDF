@@ -1,0 +1,190 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+
+import {
+  appendPathPoint,
+  normalizeRect,
+  pointInPolygon,
+  polygonBounds,
+  strokeHitsPolygon,
+  strokeHitsRect,
+} from '../src/js/core/annotate-selection-geometry.js';
+import {
+  AddStrokesCommand,
+  ModifyStrokesCommand,
+} from '../src/js/core/annotate-history.js';
+import {
+  captureStrokeSnapshot,
+  applyStrokeSnapshot,
+} from '../src/js/core/annotate-selection.js';
+import {
+  SELECTION_MODES,
+  TOOL_DEFAULTS,
+  TOOLS,
+  computeStrokeBBox,
+  drawInkStroke,
+} from '../src/js/core/annotate-tools.js';
+
+test('selection tools: 选择模式与矩形/画圈方式已注册', () => {
+  assert.ok(TOOLS.includes('select'));
+  assert.deepEqual(SELECTION_MODES, ['rect', 'lasso']);
+  assert.equal(TOOL_DEFAULTS.select.mode, 'rect');
+});
+
+test('geometry: normalizeRect 支持反向拖拽并始终返回正向矩形', () => {
+  assert.deepEqual(normalizeRect(20, 30, 5, 10), { x: 5, y: 10, width: 15, height: 20 });
+});
+
+test('geometry: 矩形选区只用候选笔画即可检出穿过区域的线段', () => {
+  const rect = { x: 0, y: 0, width: 20, height: 20 };
+  assert.equal(strokeHitsRect([{ x: -10, y: 10 }, { x: 40, y: 10 }], rect), true);
+  assert.equal(strokeHitsRect([{ x: 5, y: 5 }, { x: 10, y: 10 }], rect), true);
+  assert.equal(strokeHitsRect([{ x: 30, y: 30 }, { x: 40, y: 40 }], rect), false);
+  assert.equal(strokeHitsRect([{ x: 10, y: 10 }], rect), true);
+  assert.equal(strokeHitsRect([{ x: 21, y: 10 }], rect), false);
+});
+
+test('geometry: 画圈选择命中圈内点与穿越圈边的笔画，不误选圈外笔画', () => {
+  const polygon = [
+    { x: 0, y: 0 },
+    { x: 40, y: 0 },
+    { x: 40, y: 40 },
+    { x: 0, y: 40 },
+  ];
+  assert.equal(pointInPolygon(20, 20, polygon), true);
+  assert.equal(pointInPolygon(60, 20, polygon), false);
+  assert.equal(strokeHitsPolygon([{ x: 20, y: 10 }, { x: 20, y: 30 }], polygon), true);
+  assert.equal(strokeHitsPolygon([{ x: -20, y: 20 }, { x: 60, y: 20 }], polygon), true);
+  assert.equal(strokeHitsPolygon([{ x: 50, y: 50 }, { x: 60, y: 60 }], polygon), false);
+  assert.deepEqual(polygonBounds(polygon), { x: 0, y: 0, width: 40, height: 40 });
+});
+
+test('geometry: 画圈路径点会过滤过密采样', () => {
+  const points = [];
+  assert.equal(appendPathPoint(points, 0, 0, 2), true);
+  assert.equal(appendPathPoint(points, 1, 0, 2), false);
+  assert.equal(appendPathPoint(points, 3, 0, 2), true);
+  assert.equal(points.length, 2);
+});
+
+test('snapshot: 变换快照应用后包围盒缓存同步失效', () => {
+  const stroke = {
+    id: 's1',
+    tool: 'pen',
+    style: 'solid',
+    mode: 'free',
+    isArrow: false,
+    width: 2,
+    color: '#111111',
+    opacity: 1,
+    points: [
+      { x: 10, y: 10 },
+      { x: 20, y: 20 },
+    ],
+  };
+  const before = computeStrokeBBox(stroke);
+  const snapshot = captureStrokeSnapshot(stroke);
+  assert.notEqual(before.minX, computeStrokeBBox({ ...stroke, points: [{ x: 100, y: 100 }, { x: 110, y: 110 }] }).minX);
+  applyStrokeSnapshot(stroke, { ...snapshot, points: snapshot.points.map((p) => ({ x: p.x + 50, y: p.y })) });
+  const after = computeStrokeBBox(stroke);
+  assert.equal(Math.round(after.minX - before.minX), 50);
+  assert.equal(stroke.points[0].x, 60);
+});
+
+test('history: ModifyStrokesCommand 往返修改字段与点集', () => {
+  const stroke = {
+    id: 's1',
+    color: '#111111',
+    width: 2,
+    opacity: 1,
+    style: 'solid',
+    points: [{ x: 0, y: 0 }, { x: 10, y: 10 }],
+  };
+  const before = captureStrokeSnapshot(stroke);
+  const after = { ...before, color: '#2563eb', width: 5, points: [{ x: 20, y: 20 }, { x: 30, y: 30 }] };
+  const commands = [];
+  const annotator = {
+    applyStrokeSnapshots(_pageIndex, changes, which) {
+      commands.push(which);
+      for (const change of changes) applyStrokeSnapshot(change.stroke, change[`${which}`]);
+    },
+  };
+  const command = new ModifyStrokesCommand({ pageIndex: 0, changes: [{ stroke, before, after }] });
+  command.do(annotator);
+  assert.deepEqual(commands, ['after']);
+  assert.equal(stroke.color, '#2563eb');
+  assert.equal(stroke.width, 5);
+  assert.equal(stroke.points[0].x, 20);
+  command.undo(annotator);
+  assert.deepEqual(commands, ['after', 'before']);
+  assert.equal(stroke.color, '#111111');
+  assert.equal(stroke.width, 2);
+  assert.equal(stroke.points[0].x, 0);
+});
+
+test('history: AddStrokesCommand 批量新增/撤销调用对应原子操作', () => {
+  const calls = [];
+  const strokes = [{ id: 'a' }, { id: 'b' }];
+  const annotator = {
+    applyAddStrokes(pageIndex, list) {
+      calls.push(['add', pageIndex, list.map((item) => item.id)]);
+    },
+    applyRemoveStrokes(pageIndex, ids) {
+      calls.push(['remove', pageIndex, ids]);
+    },
+  };
+  const command = new AddStrokesCommand({ pageIndex: 2, strokes });
+  command.do(annotator);
+  command.undo(annotator);
+  assert.deepEqual(calls, [
+    ['add', 2, ['a', 'b']],
+    ['remove', 2, ['a', 'b']],
+  ]);
+});
+
+test('render: 普通笔迹与荧光笔分别使用自己的透明度', () => {
+  const makeContext = () => {
+    const ctx = {
+      globalAlpha: 1,
+      globalCompositeOperation: 'source-over',
+      strokeStyle: '',
+      fillStyle: '',
+      lineWidth: 1,
+      lineJoin: 'miter',
+      lineCap: 'butt',
+      save() {},
+      restore() {},
+      setLineDash() {},
+      beginPath() {},
+      moveTo() {},
+      lineTo() {},
+      quadraticCurveTo() {},
+      stroke() {
+        this.strokeAlpha = this.globalAlpha;
+        this.strokeComposite = this.globalCompositeOperation;
+      },
+      arc() {},
+      fill() {},
+    };
+    return ctx;
+  };
+  const base = {
+    tool: 'pen',
+    style: 'solid',
+    mode: 'free',
+    isArrow: false,
+    width: 2,
+    color: '#111111',
+    opacity: 0.35,
+    points: [{ x: 0, y: 0 }, { x: 10, y: 0 }],
+  };
+  const penCtx = makeContext();
+  drawInkStroke(penCtx, base, { toCss: (x, y) => [x, y], zoom: 1 });
+  assert.equal(penCtx.strokeAlpha, 0.35);
+  assert.equal(penCtx.strokeComposite, 'source-over');
+
+  const highlighterCtx = makeContext();
+  drawInkStroke(highlighterCtx, { ...base, tool: 'highlighter', opacity: 0.5 }, { toCss: (x, y) => [x, y], zoom: 1 });
+  assert.equal(highlighterCtx.strokeAlpha, 0.5);
+  assert.equal(highlighterCtx.strokeComposite, 'multiply');
+});

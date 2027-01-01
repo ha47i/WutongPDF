@@ -812,10 +812,12 @@ function addInkAnnotation({ pdfDoc, context, page, stroke, pageIndex, pageRotati
   annotation.set(PDFName.of('BS'), borderStyle);
 
   // 荧光笔：/Intent /InkHighlight + 手动注册 ExtGState（BM=Multiply, ca=CA=opacity）
+  // 普通笔迹默认不透明；批量调整透明度后再用普通混合模式的 ExtGState 保留 ca/CA。
   let extGStateRef = null;
-  let opacity = 1;
+  let opacity = isHighlighter
+    ? clamp(Number(stroke.opacity) || 0.4, 0.05, 1)
+    : clamp(Number(stroke.opacity) || 1, 0.05, 1);
   if (isHighlighter) {
-    opacity = clamp(Number(stroke.opacity) || 0.4, 0.05, 1);
     annotation.set(PDFName.of('Intent'), PDFName.of('InkHighlight'));
     const extGState = context.obj({
       Type: PDFName.of('ExtGState'),
@@ -824,6 +826,17 @@ function addInkAnnotation({ pdfDoc, context, page, stroke, pageIndex, pageRotati
       CA: PDFNumber.of(opacity),
     });
     // 这里必须是 Ref：字典里引用同一个 Ref，Appearance 里也引用它
+    extGStateRef = context.register(extGState);
+    annotation.set(
+      PDFName.of('Resources'),
+      context.obj({ ExtGState: context.obj({ GA: extGStateRef }) })
+    );
+  } else if (opacity < 0.999) {
+    const extGState = context.obj({
+      Type: PDFName.of('ExtGState'),
+      ca: PDFNumber.of(opacity),
+      CA: PDFNumber.of(opacity),
+    });
     extGStateRef = context.register(extGState);
     annotation.set(
       PDFName.of('Resources'),

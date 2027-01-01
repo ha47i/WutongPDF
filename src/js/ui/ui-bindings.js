@@ -104,7 +104,7 @@ export function initUiBindings(app) {
     clearConfirmTimer: 0,
   };
 
-  const DOCK_ITEM_COUNT = 4;
+  const DOCK_ITEM_COUNT = Math.max(1, ui.dockItems.length || 5);
   function dockItemWidth() {
     if (!ui.dockMain) return 0;
     return (ui.dockMain.clientWidth - 16) / DOCK_ITEM_COUNT;
@@ -1555,7 +1555,7 @@ export function initUiBindings(app) {
         state.lastTool = activeTool;
         if (ui.panel?.classList.contains('open')) closeToolPanel();
       }
-      const toolIndex = { hand: 0, pen: 1, highlighter: 2, eraser: 3 }[activeTool] ?? 1;
+      const toolIndex = { hand: 0, pen: 1, highlighter: 2, eraser: 3, select: 4 }[activeTool] ?? 1;
       ui.dockItems.forEach((item, index) => {
         item.classList.toggle('selected', index === toolIndex);
         item.classList.remove('active');
@@ -2094,8 +2094,8 @@ export function initUiBindings(app) {
   });
 
   /* ---------------- 底部批注工具栏 ---------------- */
-  const PANEL_TITLES = ['多指操作', '笔设置', '荧光笔设置', '擦除设置'];
-  const TOOL_BY_INDEX = ['hand', 'pen', 'highlighter', 'eraser'];
+  const PANEL_TITLES = ['多指操作', '笔设置', '荧光笔设置', '擦除设置', '选择设置'];
+  const TOOL_BY_INDEX = ['hand', 'pen', 'highlighter', 'eraser', 'select'];
 
   function toolState() {
     return app.annotator.getToolState();
@@ -2761,6 +2761,16 @@ export function initUiBindings(app) {
     bindRange(2, hiRanges[0], 'width', 1);
     bindRange(2, hiRanges[1], 'opacity', 2);
 
+    // 选择：矩形 / 画圈
+    const selectBody = bodyOf(4);
+    const selectButtons = $$('.selection-mode-seg button', selectBody);
+    selectButtons.forEach((button) => {
+      safeOn(button, 'click', () => {
+        app.annotator.updateToolSetting('select', 'mode', button.dataset.selectMode === 'lasso' ? 'lasso' : 'rect');
+        syncPanelValues();
+      });
+    });
+
     // 擦除：半径 + 清除整页
     const eraserBody = bodyOf(3);
     bindRange(3, $('input[type=range]', eraserBody), 'radius', 0);
@@ -2825,6 +2835,10 @@ export function initUiBindings(app) {
     const hiSegs = $$('.seg', bodyOf(2));
     setSeg(hiSegs[0], [toolValues.highlighter.mode === 'free', toolValues.highlighter.mode === 'line']);
     setSeg(hiSegs[1], [toolValues.highlighter.layerOrder === 'below', toolValues.highlighter.layerOrder === 'above']);
+    setSeg(bodyOf(4)?.querySelector('.selection-mode-seg'), [
+      toolValues.select?.mode !== 'lasso',
+      toolValues.select?.mode === 'lasso',
+    ]);
 
     // 区间来自 config / annotator limits
     const limits = app.annotator.getLimits();

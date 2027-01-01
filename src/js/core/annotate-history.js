@@ -3,10 +3,12 @@
  *
  * 每个命令只保存“这次改动涉及的对象引用 + 数组下标”：
  *   - AddStrokeCommand    新增一条笔画（重做时插回原下标）
+ *   - AddStrokesCommand   批量新增（克隆等）并保持笔画顺序
  *   - EraseStrokesCommand 一次擦除动作删掉的所有笔画（含原下标，撤销时插回原位）
+ *   - ModifyStrokesCommand 批量移动/缩放/旋转/改样式：只存 before/after 字段快照
  *
  * 命令本身不碰 Canvas，只调用 Annotator 暴露的原子操作：
- *   applyAddStroke / applyRemoveStrokes / applyRestoreStrokes
+ *   applyAddStroke / applyAddStrokes / applyRemoveStrokes / applyRestoreStrokes / applyStrokeSnapshots
  * 这些原子操作内部会做「局部重绘」或「增量绘制」，因此撤销/重做不会全量重绘。
  *
  * 命令栈有上限（默认 200 步），避免长时间使用后内存无限增长。
@@ -53,6 +55,50 @@ export class EraseStrokesCommand {
 
   undo(annotator) {
     annotator.applyRestoreStrokes(this.pageIndex, this.entries);
+  }
+}
+
+/** 批量新增（按传入顺序追加到页尾）；撤销按 id 批量移除 */
+export class AddStrokesCommand {
+  /**
+   * @param {{pageIndex:number, strokes:Array<object>}} options
+   */
+  constructor({ pageIndex, strokes }) {
+    this.pageIndex = pageIndex;
+    this.strokes = strokes;
+  }
+
+  do(annotator) {
+    annotator.applyAddStrokes(this.pageIndex, this.strokes);
+  }
+
+  undo(annotator) {
+    annotator.applyRemoveStrokes(
+      this.pageIndex,
+      this.strokes.map((stroke) => stroke.id)
+    );
+  }
+}
+
+/**
+ * 批量修改已有的笔画对象。changes 中每一项保存同一个对象引用以及改动前后的字段快照；
+ * 不深拷贝整页数组，也不在命令里碰 Canvas（由 Annotator.applyStrokeSnapshots 做局部重绘）。
+ */
+export class ModifyStrokesCommand {
+  /**
+   * @param {{pageIndex:number, changes:Array<{stroke:object, before:object, after:object}>}} options
+   */
+  constructor({ pageIndex, changes }) {
+    this.pageIndex = pageIndex;
+    this.changes = changes;
+  }
+
+  do(annotator) {
+    annotator.applyStrokeSnapshots(this.pageIndex, this.changes, 'after');
+  }
+
+  undo(annotator) {
+    annotator.applyStrokeSnapshots(this.pageIndex, this.changes, 'before');
   }
 }
 

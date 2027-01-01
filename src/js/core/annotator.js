@@ -36,6 +36,7 @@
 import {
   CSS_UNITS,
   MULTI_TOUCH_MODES,
+  SELECTION_MODES,
   mergeLimits,
   STROKE_MODES,
   STROKE_STYLES,
@@ -52,7 +53,16 @@ import {
   strokeDashPattern,
 } from './annotate-tools.js';
 import { PageEraserMap } from './annotate-eraser.js';
-import { AddStrokeCommand, CommandManager, EraseStrokesCommand } from './annotate-history.js';
+import {
+  AddStrokeCommand,
+  CommandManager,
+  EraseStrokesCommand,
+  ModifyStrokesCommand,
+} from './annotate-history.js';
+import {
+  AnnotateSelection,
+  applyStrokeSnapshot,
+} from './annotate-selection.js';
 
 const STREAMLINE = 0.65; // 输入流线化系数
 const MAX_ANNOTATION_CANVAS_PIXELS = 16_000_000; // 保持完整 DPR，笔迹不能为了性能被降采样变糊
@@ -334,6 +344,8 @@ class AnnotationPage {
     }
 
     this.#signature = signature;
+    // 选区预览可能临时隐藏了笔画；视图重建索引前先取消预览并恢复原笔画。
+    this.#annotator.handleSelectionBeforeViewChange?.(this.#pageIndex);
     this.#historyPathCache.clear();
     // 视图变了，正在画的笔画/擦除动作坐标已失效 → 收尾并整页重绘
     this.#annotator.finishActiveForLayer(this);
@@ -353,6 +365,7 @@ class AnnotationPage {
         this.#rebuildIndex();
         this.#syncHistoryTiles(this.#lastView ?? view);
         this.#eraserMap?.rebuild();
+        this.#annotator.handleSelectionViewChanged?.(this.#pageIndex);
       })
       .catch((error) => {
         console.error(`[annotate] 第 ${this.#pageNumber} 页 viewport 获取失败`, error);
@@ -1857,9 +1870,12 @@ export class Annotator {
     pen: { ...TOOL_DEFAULTS.pen },
     highlighter: { ...TOOL_DEFAULTS.highlighter },
     eraser: { ...TOOL_DEFAULTS.eraser },
+    select: { ...TOOL_DEFAULTS.select },
     hand: { ...TOOL_DEFAULTS.hand },
   };
   #history;
+  #selection;
+  #colorPalettes = { pen: [], highlighter: [] };
   /** 绘制会话：pointerId -> { stroke, layer, entry, pointerId, rect, start }（多笔同画时可能有多个） */
   #drawSessions = new Map();
   /** 擦除会话：pointerId -> { layer, entry, pointerId, rect }（多指同擦时可能有多个） */
@@ -1884,7 +1900,13 @@ export class Annotator {
     this.#onGestureStart = onGestureStart;
     this.#onInteractionChange = onInteractionChange;
     this.#history = new CommandManager({ annotator: this });
+    const colors = config?.colors || {};
+    this.#colorPalettes = {
+      pen: Array.isArray(colors.pen) ? [...colors.pen] : [],
+      highlighter: Array.isArray(colors.highlighter) ? [...colors.highlighter] : [],
+    };
     this.#applyConfig(config?.annotator);
+    this.#selection = new AnnotateSelection(this);
     this.#applyToolClasses();
   }
 
@@ -1946,6 +1968,11 @@ export class Annotator {
       this.#tools.eraser.radius = clampBy('radius', eraser.radius, this.#tools.eraser.radius);
     }
 
+    const select = input.select;
+    if (select && typeof select === 'object' && SELECTION_MODES.includes(select.mode)) {
+      this.#tools.select.mode = select.mode;
+    }
+
     const hand = input.hand;
     if (hand && typeof hand === 'object' && MULTI_TOUCH_MODES.includes(hand.multiTouch)) {
       this.#tools.hand.multiTouch = hand.multiTouch;
@@ -1970,7 +1997,16 @@ export class Annotator {
       pen: { ...this.#tools.pen },
       highlighter: { ...this.#tools.highlighter },
       eraser: { ...this.#tools.eraser },
+      select: { ...this.#tools.select },
       hand: { ...this.#tools.hand },
+    };
+  }
+
+  /** config.json 的颜色预设；选区样式面板与左侧工具面板共用同一份色板 */
+  getColorPalettes() {
+    return {
+      pen: [...this.#colorPalettes.pen],
+      highlighter: [...this.#colorPalettes.highlighter],
     };
   }
 
@@ -1998,6 +2034,11 @@ export class Annotator {
   setTool(tool) {
     if (!TOOLS.includes(tool)) return;
     if (this.#tools.active === tool) return;
+    if (this.#tools.active === 'select' && tool !== 'select') {
+      this.#selection?.clear();
+    } else {
+      this.#selection?.cancelPendingInteraction();
+    }
     this.finishActiveGesture();
     this.#tools.active = tool;
     this.#applyToolClasses();
@@ -2020,7 +2061,11 @@ export class Annotator {
         }
         break;
       case 'mode':
-        if (['free', 'line'].includes(value)) settings.mode = value;
+        if (tool === 'select') {
+          if (SELECTION_MODES.includes(value)) settings.mode = value;
+        } else if (['free', 'line'].includes(value)) {
+          settings.mode = value;
+        }
         break;
       case 'isArrow':
         if (tool === 'pen') settings.isArrow = !!value;
@@ -2089,11 +2134,86 @@ export class Annotator {
   }
 
   undo() {
+    this.#selection?.cancelPendingInteraction();
     return this.#history.undo();
   }
 
   redo() {
+    this.#selection?.cancelPendingInteraction();
     return this.#history.redo();
+  }
+
+  /* ---------------- 选择模式入口 ---------------- */
+
+  /** 当前可见/交互中的页码（0 基）；无则返回 -1 */
+  currentPageIndex() {
+    const centerX = typeof window !== 'undefined' ? window.innerWidth / 2 : 0;
+    const centerY = typeof window !== 'undefined' ? window.innerHeight / 2 : 0;
+    for (const [pageNumber, layer] of this.#layers) {
+      if (!layer?.ready || !layer.surface?.isConnected) continue;
+      const rect = layer.surface.getBoundingClientRect();
+      if (centerX >= rect.left && centerX <= rect.right && centerY >= rect.top && centerY <= rect.bottom) {
+        return pageNumber - 1;
+      }
+    }
+    for (const [pageNumber, layer] of this.#layers) {
+      if (pageNumber && layer?.ready && layer.surface?.isConnected) return pageNumber - 1;
+    }
+    return -1;
+  }
+
+  getLayerForPage(pageIndex) {
+    return this.#layers.get(pageIndex + 1) ?? null;
+  }
+
+  clearSelection() {
+    this.#selection?.clear();
+  }
+
+  getSelectionState() {
+    return (
+      this.#selection?.getSelectionState() ?? {
+        count: 0,
+        pen: 0,
+        highlighter: 0,
+        pageIndex: -1,
+        transformMode: null,
+        rect: null,
+        ids: [],
+        activeGesture: false,
+      }
+    );
+  }
+
+  handleSelectionBeforeViewChange(pageIndex) {
+    this.#selection?.handleBeforeViewChange(pageIndex);
+  }
+
+  handleSelectionViewChanged(pageIndex) {
+    this.#selection?.handleViewChanged(pageIndex);
+  }
+
+  handleSelectionLayerDetached(pageIndex) {
+    this.#selection?.handleLayerDetached(pageIndex);
+  }
+
+  /** 选区拖拽/样式预览期间暂停后台分块渲染，把主线程留给变换预览 */
+  setSelectionInteraction(busy) {
+    this.#onInteractionChange?.(!!busy);
+  }
+
+  /** 选区控制器已临时隐藏这些笔画；提交时原地改数据、恢复渲染并记入历史栈 */
+  commitHiddenSelectionChanges(pageIndex, changes, hiddenStrokes = null) {
+    if (!Array.isArray(changes) || changes.length === 0) return;
+    for (const change of changes) applyStrokeSnapshot(change.stroke, change.after);
+    const restore = Array.isArray(hiddenStrokes)
+      ? hiddenStrokes
+      : changes.map((change) => change.stroke);
+    const layer = this.#layers.get(pageIndex + 1);
+    layer?.restoreStrokesRendering(restore, { immediate: restore.length <= IMMEDIATE_REDRAW_STROKES });
+    this.#contentRevision += 1;
+    this.#history.record(new ModifyStrokesCommand({ pageIndex, changes }));
+    this.#notify();
   }
 
   /* ---------------- 页面挂载 / 视图同步（供 annotate-renderer 调用） ---------------- */
@@ -2134,6 +2254,7 @@ export class Annotator {
   detachPage(pageNumber) {
     const layer = this.#layers.get(pageNumber);
     if (!layer) return;
+    this.handleSelectionLayerDetached(layer.pageIndex);
     this.finishActiveForLayer(layer);
     layer.destroy();
     this.#layers.delete(pageNumber);
@@ -2170,6 +2291,7 @@ export class Annotator {
    */
   importAnnotations(annotations) {
     this.finishActiveGesture();
+    this.#selection?.clear();
     this.#history.clear();
     this.#strokesByPage.clear();
     for (const entry of Array.isArray(annotations) ? annotations : []) {
@@ -2205,6 +2327,7 @@ export class Annotator {
    */
   shiftPageIndexesForInsert(insertIndex) {
     this.finishActiveGesture();
+    this.#selection?.clear();
     const next = new Map();
     for (const [pageIndex, list] of this.#strokesByPage) {
       const nextIndex = pageIndex >= insertIndex ? pageIndex + 1 : pageIndex;
@@ -2230,6 +2353,7 @@ export class Annotator {
     const list = this.#strokesByPage.get(pageIndex);
     if (!list || list.length === 0) return false;
     this.finishActiveGesture();
+    this.#selection?.clear();
     const entries = list.map((stroke, index) => ({ stroke, index }));
     this.#history.execute(new EraseStrokesCommand({ pageIndex, entries }));
     return true;
@@ -2240,6 +2364,7 @@ export class Annotator {
    */
   shiftPageIndexesForDelete(pageIndex) {
     this.finishActiveGesture();
+    this.#selection?.clear();
     this.#strokesByPage.delete(pageIndex);
     const next = new Map();
     for (const [oldIndex, list] of this.#strokesByPage) {
@@ -2300,6 +2425,7 @@ export class Annotator {
   /** 打开新文档时清空全部笔迹与历史 */
   resetDocument() {
     this.finishActiveGesture();
+    this.#selection?.clear();
     this.#contentRevision += 1;
     this.#strokesByPage.clear();
     this.#history.clear();
@@ -2321,6 +2447,42 @@ export class Annotator {
       if (appended) layer.addStrokeRendering(stroke);
       else layer.restoreStrokesRendering([stroke], { immediate: true });
     }
+    this.#notify();
+  }
+
+  /** 批量新增（克隆命令）：一次插入并只触发一次局部重绘/通知 */
+  applyAddStrokes(pageIndex, strokes) {
+    if (!Array.isArray(strokes) || strokes.length === 0) return;
+    this.#contentRevision += 1;
+    const list = this.#ensureList(pageIndex);
+    list.push(...strokes);
+    const layer = this.#layers.get(pageIndex + 1);
+    layer?.restoreStrokesRendering(strokes, {
+      immediate: strokes.length <= IMMEDIATE_REDRAW_STROKES,
+    });
+    this.#notify();
+  }
+
+  /**
+   * 批量把笔画恢复成某个字段快照（移动/缩放/旋转/颜色/粗细/透明度/镜像共用）。
+   * 先按旧几何从索引与分块里移除，再原地更新数据并重新按新几何加回，
+   * 因此 AABB 索引、橡皮擦映射和可见分块始终与数据一致。
+   */
+  applyStrokeSnapshots(pageIndex, changes, which = 'after') {
+    if (!Array.isArray(changes) || changes.length === 0) return;
+    const layer = this.#layers.get(pageIndex + 1);
+    const strokes = changes.map((change) => change.stroke);
+    layer?.removeStrokesRendering(strokes, {
+      immediate: strokes.length <= IMMEDIATE_REDRAW_STROKES,
+    });
+    for (const change of changes) {
+      const snapshot = which === 'before' ? change.before : change.after;
+      applyStrokeSnapshot(change.stroke, snapshot);
+    }
+    layer?.restoreStrokesRendering(strokes, {
+      immediate: strokes.length <= IMMEDIATE_REDRAW_STROKES,
+    });
+    this.#contentRevision += 1;
     this.#notify();
   }
 
@@ -2372,6 +2534,11 @@ export class Annotator {
     if (!layer.ready) return;
     const tool = this.#tools.active;
     if (tool === 'hand') return;
+    if (tool === 'select') {
+      this.#onGestureStart?.();
+      this.#selection.handlePointerDown(layer, event);
+      return;
+    }
     // 落笔前停掉页面惯性滚动，避免边滑边写导致坐标错位
     this.#onGestureStart?.();
     this.#onInteractionChange?.(true);
@@ -2422,6 +2589,10 @@ export class Annotator {
   }
 
   handlePointerMove(layer, event) {
+    if (this.#selection?.isHandlingPointer(event.pointerId)) {
+      this.#selection.handlePointerMove(layer, event);
+      return;
+    }
     const draw = this.#drawSessions.get(event.pointerId);
     if (draw && draw.layer === layer) {
       event.preventDefault();
@@ -2474,6 +2645,10 @@ export class Annotator {
   }
 
   handlePointerUp(layer, event) {
+    if (this.#selection?.isHandlingPointer(event.pointerId)) {
+      this.#selection.handlePointerUp(layer, event);
+      return;
+    }
     const draw = this.#drawSessions.get(event.pointerId);
     if (draw && draw.layer === layer) {
       const target = layer.cssToPdf(event.clientX, event.clientY, draw.rect);
@@ -2504,6 +2679,10 @@ export class Annotator {
   }
 
   handlePointerCancel(layer, event) {
+    if (this.#selection?.isHandlingPointer(event.pointerId)) {
+      this.#selection.handlePointerCancel(layer, event);
+      return;
+    }
     const draw = this.#drawSessions.get(event.pointerId);
     if (draw && draw.layer === layer) {
       this.#finishDraw(draw, false);
@@ -2527,6 +2706,7 @@ export class Annotator {
   cancelActiveGestureForMultiTouch() {
     for (const draw of [...this.#drawSessions.values()]) this.#finishDraw(draw, false);
     this.#abortEraseForMultiTouch();
+    this.#selection?.cancelGesture();
     this.#endInteractionIfIdle();
   }
 
@@ -2556,6 +2736,7 @@ export class Annotator {
   finishActiveGesture() {
     for (const draw of [...this.#drawSessions.values()]) this.#finishDraw(draw, false);
     for (const session of [...this.#eraseSessions.values()]) this.#finishErase(session);
+    this.#selection?.cancelGesture();
     this.#endInteractionIfIdle();
   }
 
@@ -2566,6 +2747,7 @@ export class Annotator {
     for (const session of [...this.#eraseSessions.values()]) {
       if (session.layer === layer) this.#finishErase(session);
     }
+    if (this.#selection?.hasActiveGesture) this.#selection.cancelGesture();
   }
 
   /** 该页当前是否有进行中的绘制/擦除手势（搬取景区域前要检查） */
@@ -2576,6 +2758,7 @@ export class Annotator {
     for (const session of this.#eraseSessions.values()) {
       if (session.layer === layer) return true;
     }
+    if (this.#selection?.hasActiveGesture) return true;
     return false;
   }
 
@@ -2755,6 +2938,11 @@ export class Annotator {
   }
 
   #notify() {
+    try {
+      this.#selection?.syncAfterContentChange();
+    } catch (error) {
+      console.error('[annotate] 同步选区状态失败', error);
+    }
     for (const listener of [...this.#listeners]) {
       try {
         listener();
@@ -2773,6 +2961,7 @@ export class Annotator {
       pages: this.#layers.size,
       strokes,
       activeGesture: this.#drawSessions.size > 0 || this.#eraseSessions.size > 0,
+      selection: this.#selection?.getSelectionState() ?? null,
       history: { undo: this.#history.undoCount, redo: this.#history.redoCount },
       layers: [...this.#layers.values()].map((layer) => layer.stats()),
     };

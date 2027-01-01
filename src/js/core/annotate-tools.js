@@ -26,12 +26,20 @@ export const INK_TOOLS = ['pen', 'highlighter'];
 export const STROKE_STYLES = ['solid', 'dashed', 'dashdot'];
 /** 绘制模式 */
 export const STROKE_MODES = ['free', 'line'];
+/** 选择方式 */
+export const SELECTION_MODES = ['rect', 'lasso'];
+
+export const SELECTION_MODE_LABELS = {
+  rect: '矩形选择',
+  lasso: '画圈选择',
+};
 
 export const TOOL_LABELS = {
   hand: '手',
   pen: '笔',
   highlighter: '荧光笔',
   eraser: '擦除',
+  select: '选择',
 };
 
 export const STYLE_LABELS = {
@@ -76,6 +84,7 @@ export const TOOL_DEFAULTS = {
     layerOrder: 'below', // 默认压在普通笔迹下面
   },
   eraser: { radius: 12 },
+  select: { mode: 'rect' },
   // 手工具的设置：只描述“当前是笔/荧光笔/擦除时，多指怎么操作”
   hand: { multiTouch: 'zoom-pan' },
 };
@@ -115,7 +124,7 @@ export function mergeLimits(input) {
 }
 
 /** 所有工具模式（批注工具栏） */
-export const TOOLS = ['hand', 'pen', 'highlighter', 'eraser'];
+export const TOOLS = ['hand', 'pen', 'highlighter', 'eraser', 'select'];
 
 /** 生成笔画 id（浏览器支持 randomUUID 就用它） */
 export function createStrokeId() {
@@ -171,6 +180,14 @@ export function strokeDashPattern(stroke, lineWidth) {
 
 /** 笔画包围盒缓存（笔画对象创建后不再变化，WeakMap 不占内存泄漏风险） */
 const bboxCache = new WeakMap();
+
+/**
+ * 选区变换会原地修改笔画（移动/缩放/旋转/颜色/粗细/透明度），
+ * 因此改动几何或线宽前必须清掉这一笔的包围盒缓存，避免索引与重绘继续使用旧范围。
+ */
+export function invalidateStrokeBBox(stroke) {
+  if (stroke) bboxCache.delete(stroke);
+}
 
 /**
  * 笔画在 PDF 坐标里的包围盒（已按线宽/箭头放宽）。
@@ -286,10 +303,15 @@ export function drawInkStroke(ctx, stroke, options) {
   ctx.lineCap = 'round';
   ctx.strokeStyle = paint;
   ctx.fillStyle = paint;
-  if (isHighlighter && !plain) {
-    // 荧光笔：相乘混色 + 半透明（画完由 ctx.restore() 还原，不会污染后续绘制）
-    ctx.globalCompositeOperation = 'multiply';
-    ctx.globalAlpha = Math.min(1, Math.max(0.05, stroke.opacity ?? 0.4));
+  if (!plain) {
+    if (isHighlighter) {
+      // 荧光笔：相乘混色 + 半透明（画完由 ctx.restore() 还原，不会污染后续绘制）
+      ctx.globalCompositeOperation = 'multiply';
+      ctx.globalAlpha = Math.min(1, Math.max(0.05, stroke.opacity ?? 0.4));
+    } else {
+      // 普通笔迹默认完全不透明；批量调整透明度后也按 stroke.opacity 渲染。
+      ctx.globalAlpha = Math.min(1, Math.max(0.05, stroke.opacity ?? 1));
+    }
   }
 
   const dash = solid ? null : strokeDashPattern(stroke, lineWidth);
