@@ -20,6 +20,7 @@ import {
   imageDataToBytes,
   imageFrameHitsRect,
   imageFrameToPdf,
+  imageRectForReplacement,
   prepareImageData,
   serializeAnnotation,
   serializeAnnotations,
@@ -139,6 +140,15 @@ test('image model: 替换图片只在内容快照中按引用保存 imageData/me
   applyImageSnapshot(annotation, contentSnapshot);
   assert.equal(annotation.imageData, before);
   assert.equal(annotation.meta.originalFileName, 'hello.png');
+});
+
+test('image model: 替换图片保持宽度和中心，按新图片宽高比重算高度', () => {
+  const rect = { x: 100, y: 200, width: 200, height: 100 };
+  const portrait = imageRectForReplacement(rect, 600, 1200);
+  assert.deepEqual(portrait, { x: 100, y: 50, width: 200, height: 400 });
+  const landscape = imageRectForReplacement(rect, 1200, 600);
+  assert.deepEqual(landscape, { x: 100, y: 200, width: 200, height: 100 });
+  assert.deepEqual(imageRectForReplacement(rect, 0, 0), rect);
 });
 
 test('image model: 导出元数据钩子和 Alt Text 钩子', () => {

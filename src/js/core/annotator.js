@@ -79,6 +79,7 @@ import {
   deserializeAnnotations,
   imageAnnotationCssFrame,
   imageFrameHitsCircle,
+  imageRectForReplacement,
   base64ToBytes,
   normalizeDegrees,
   serializeAnnotations,
@@ -96,6 +97,11 @@ const REGION_KEEP = 0.2;
 // 历史笔迹按 512 CSS px 的固定网格分块绘制（与视口解耦）：
 // 滚动时只新增新露出的块，已画好的块原样复用、不重传整张巨型画布。
 const HISTORY_TILE_CSS = 512;
+// 统一层级的渲染槽位：每个“图片带”预留 256 个 z-index，带内笔迹按连续类型拆成子画布
+// （run）；笔迹子层 z = band*256 + 1 + run，图片 z = (rank+1)*256 - 1。
+// 这样普通笔迹与荧光笔可以任意交错，同时荧光笔子画布可单独启用 CSS multiply。
+const HISTORY_Z_STRIDE = 256;
+const HISTORY_Z_STROKE_OFFSET = 1;
 // 少量笔迹的撤销/重做（如单笔新增、擦掉几笔）立即局部重画，保证点击当帧就能看到，
 // 不等异步分块；批量清空等大操作仍走切片重绘，避免长时间占用主线程。
 const IMMEDIATE_REDRAW_STROKES = 12;
@@ -310,7 +316,7 @@ class AnnotationPage {
 
   get historyCanvas() {
     for (const tile of this.#tiles.values()) {
-      const layer = tile.layers.get('pen');
+      const layer = tile.layers.values().next().value || null;
       if (layer) return layer.canvas;
     }
     return null;
@@ -424,7 +430,9 @@ class AnnotationPage {
       el.title = alt;
       el.style.opacity = String(Number.isFinite(Number(image.opacity)) ? Number(image.opacity) : 1);
       // 第 rank 张图片放在第 rank 带笔迹之上、下一带之下。
-      el.style.zIndex = String((rankById.get(image.id) ?? 0) * 2 + 1);
+      el.style.zIndex = String(
+        ((rankById.get(image.id) ?? 0) + 1) * HISTORY_Z_STRIDE - 1
+      );
       el.classList.toggle('is-selected', this.#annotator.isImageSelected?.(image.id) === true);
       // 批注页刚创建时 viewport 还在异步获取；此时先挂好 <img>，
       // setView 完成后再排版，避免在无 viewport 时调用坐标换算。
@@ -708,7 +716,7 @@ class AnnotationPage {
     }
     const canvas = this.#createCanvas('annotation-active annotation-active-extra');
     canvas.style.pointerEvents = 'none'; // 附加层只负责显示，事件仍由主层接收
-    canvas.style.zIndex = '100000';
+    canvas.style.zIndex = '10000000';
     this.#container.appendChild(canvas);
     const ctx = canvas.getContext('2d');
     const entry = {
@@ -736,7 +744,7 @@ class AnnotationPage {
     if (this.#primaryActive) return this.#primaryActive;
     const canvas = this.#createCanvas('annotation-active');
     canvas.style.pointerEvents = 'none'; // 事件由透明指针层接收
-    canvas.style.zIndex = '100000';
+    canvas.style.zIndex = '10000000';
     this.#container.appendChild(canvas);
     const ctx = canvas.getContext('2d');
     const entry = {
@@ -880,14 +888,71 @@ class AnnotationPage {
     return col + ':' + row;
   }
 
-  /** 取（必要时创建）一块的画布。band：位于本层笔迹下方的图片数量（决定 z-index）。 */
-  #tileLayer(tile, band) {
-    let layer = tile.layers.get(band);
+  #layerKey(band, run) {
+    return `${Math.max(0, Number(band) || 0)}:${Math.max(0, Number(run) || 0)}`;
+  }
+
+  #strokeLayerKind(stroke) {
+    return stroke.tool === 'highlighter' ? 'highlighter' : 'pen';
+  }
+
+  /**
+   * 把一块内相交的笔迹按统一 z 顺序映射到画布子层：
+   * 同一个图片带（band）内连续的同类型（普通笔/荧光笔）为一个 run。
+   * 只在整块重建/局部重画计划时计算，局部重画会复用它以保证层 key 一致。
+   */
+  #tileItems(tile) {
+    const strokes = this.orderedStrokesInCssRect(tile.rect);
+    const lastKind = new Map();
+    const runByBand = new Map();
+    const items = [];
+    for (const stroke of strokes) {
+      const band = Math.max(0, this.#groupForStroke(stroke));
+      const kind = this.#strokeLayerKind(stroke);
+      let run = runByBand.get(band) ?? 0;
+      if (lastKind.has(band) && lastKind.get(band) !== kind) run += 1;
+      runByBand.set(band, run);
+      lastKind.set(band, kind);
+      items.push({
+        band,
+        run,
+        kind,
+        key: this.#layerKey(band, run),
+        stroke,
+      });
+    }
+    return items;
+  }
+
+  #rememberTileLayers(tile, items) {
+    const next = new Map();
+    for (const item of items) {
+      next.set(item.stroke.id, {
+        band: item.band,
+        run: item.run,
+        kind: item.kind,
+        key: item.key,
+      });
+    }
+    tile.strokeLayers = next;
+  }
+
+  /**
+   * 取（必要时创建）一块的子画布。band：位于本层笔迹下方的图片数量；run：带内连续类型段。
+   * 荧光笔子层使用 CSS mix-blend-mode: multiply，绘制时自身按 source-over + 每条透明度绘制，
+   * 这样能像“画在图片/下层内容上”的荧光笔一样相乘，并且普通笔迹层保持正常覆盖。
+   */
+  #tileLayer(tile, band, run = 0, kind = 'pen') {
+    const safeBand = Math.max(0, Number(band) || 0);
+    const safeRun = Math.max(0, Number(run) || 0);
+    const key = this.#layerKey(safeBand, safeRun);
+    let layer = tile.layers.get(key);
     if (layer) return layer;
-    // 所有笔迹（普通笔 + 荧光笔）在每一带内按统一层级顺序画到同一张画布，
-    // 不再为“上方/下方荧光笔”单独造层，也允许图片插在任意带之间。
-    const canvas = this.#createCanvas('annotation-history');
-    canvas.style.zIndex = String(Math.max(0, Number(band) || 0) * 2);
+    const canvas = this.#createCanvas(
+      kind === 'highlighter' ? 'annotation-history annotation-highlighter' : 'annotation-history'
+    );
+    canvas.style.zIndex = String(safeBand * HISTORY_Z_STRIDE + HISTORY_Z_STROKE_OFFSET + safeRun);
+    if (kind === 'highlighter') canvas.style.mixBlendMode = 'multiply';
     const rect = tile.rect;
     const dpr = this.#tileDpr;
     const pixelWidth = Math.max(1, Math.round(rect.width * dpr));
@@ -904,9 +969,18 @@ class AnnotationPage {
     const sx = pixelWidth / rect.width;
     const sy = pixelHeight / rect.height;
     ctx.setTransform(sx, 0, 0, sy, -rect.x * sx, -rect.y * sy);
-    layer = { canvas, ctx };
-    tile.layers.set(band, layer);
+    layer = { canvas, ctx, band: safeBand, run: safeRun, kind, key };
+    tile.layers.set(key, layer);
     return layer;
+  }
+
+  #topLayerForBand(tile, band) {
+    let top = null;
+    for (const layer of tile.layers.values()) {
+      if (layer.band !== band) continue;
+      if (!top || layer.run > top.run) top = layer;
+    }
+    return top;
   }
 
   #clearTileLayer(layer) {
@@ -948,28 +1022,23 @@ class AnnotationPage {
 
   /**
    * 为一块建立重画计划：清空现有层，按页面顺序列出相交笔画。
-   * 统一层级下 group 是“位于本笔迹下方的图片数量”（z 带）：同一带内的笔迹与荧光笔
-   * 按统一 zIndex 顺序画到同一张画布，图片 DOM 的 z=2j+1 负责插在带与带之间。
+   * 统一层级下 band 是“位于本笔迹下方的图片数量”（z 带）；带内再按连续类型拆成
+   * 普通笔/荧光笔子画布，图片 DOM 的 z 由统一槽位公式插入带与带之间。
    */
   #beginTilePaint(tile) {
-    const strokes = this.orderedStrokesInCssRect(tile.rect);
-    const list = [];
-    const groups = new Set();
-    for (const stroke of strokes) {
-      const group = this.#groupForStroke(stroke);
-      groups.add(group);
-      list.push({ group, stroke });
-    }
-    for (const [group, layer] of [...tile.layers]) {
-      if (groups.has(group)) {
+    const list = this.#tileItems(tile);
+    this.#rememberTileLayers(tile, list);
+    const keys = new Set(list.map((item) => item.key));
+    for (const [key, layer] of [...tile.layers]) {
+      if (keys.has(key)) {
         this.#clearTileLayer(layer);
         continue;
       }
-      // 这一组已经没有笔迹（撤销/擦除后）：连同画布一起释放
+      // 这个子层已经没有笔迹（撤销/擦除后）：连同画布一起释放
       layer.canvas.width = 0;
       layer.canvas.height = 0;
       layer.canvas.remove();
-      tile.layers.delete(group);
+      tile.layers.delete(key);
     }
     tile.paint = { list, index: 0 };
   }
@@ -982,7 +1051,7 @@ class AnnotationPage {
     let drawn = 0;
     while (plan.index < plan.list.length) {
       const item = plan.list[plan.index];
-      const layer = this.#tileLayer(tile, item.group);
+      const layer = this.#tileLayer(tile, item.band, item.run, item.kind);
       this.#drawHistoryStroke(layer.ctx, item.stroke);
       plan.index += 1;
       drawn += 1;
@@ -1038,7 +1107,25 @@ class AnnotationPage {
    */
   #appendStrokeToTiles(stroke, box) {
     if (this.#destroyed || !this.#viewport || !this.#tiles.size) return;
-    const group = this.#groupForStroke(stroke);
+    const band = Math.max(0, this.#groupForStroke(stroke));
+    const kind = this.#strokeLayerKind(stroke);
+    const pushToPlan = (tile) => {
+      if (!tile.paint) return;
+      const list = tile.paint.list;
+      let last = null;
+      for (let i = list.length - 1; i >= 0; i -= 1) {
+        if (list[i].band !== band) continue;
+        last = list[i];
+        break;
+      }
+      const run = last ? (last.kind === kind ? last.run : last.run + 1) : 0;
+      const mapping = { band, run, kind, key: this.#layerKey(band, run) };
+      list.push({
+        ...mapping,
+        stroke,
+      });
+      tile.strokeLayers.set(stroke.id, mapping);
+    };
     for (const tile of this.#tiles.values()) {
       const tr = tile.rect;
       if (
@@ -1052,16 +1139,25 @@ class AnnotationPage {
       if (this.#paintQueue.has(tile)) {
         // 尚未开始画（plan 为空）或正在分片画：新笔迹在页面数组末尾，
         // 追加到计划末尾即可保持正确叠放；若 plan 还没建立，重画时自然包含它。
-        if (tile.paint) tile.paint.list.push({ group, stroke });
+        pushToPlan(tile);
         continue;
       }
       if (tile.paint) {
         // 理论上分片中的块也在队列里；保险处理
-        tile.paint.list.push({ group, stroke });
+        pushToPlan(tile);
         continue;
       }
-      // 已画完：直接追加到该组的层末尾，无需清空、无需重画旧笔迹
-      const layer = this.#tileLayer(tile, group);
+      // 已画完：新笔迹是整页最上层，直接追加到该带最后一个同类型子层末尾；
+      // 若类型不同则新建一个 run（在带内 Z 槽位更高），无需重画旧笔迹。
+      const top = this.#topLayerForBand(tile, band);
+      const run = top && top.kind === kind ? top.run : top ? top.run + 1 : 0;
+      const layer = top && top.kind === kind ? top : this.#tileLayer(tile, band, run, kind);
+      tile.strokeLayers.set(stroke.id, {
+        band,
+        run,
+        kind,
+        key: this.#layerKey(band, run),
+      });
       this.#drawHistoryStroke(layer.ctx, stroke);
     }
   }
@@ -1124,9 +1220,12 @@ class AnnotationPage {
             y,
             width: Math.min(size, this.#cssWidth - x),
             height: Math.min(size, this.#cssHeight - y),
-          },
-          layers: new Map(),
-        };
+      },
+      layers: new Map(),
+      // strokeId -> { band, run, kind, key }：局部重画沿用整块建立时的子层映射，
+      // 删除笔迹时保留旧映射，撤销恢复可直接回到原层；整块重画时才重新计算。
+      strokeLayers: new Map(),
+    };
         this.#tiles.set(key, tile);
         this.#queueTilePaint(tile);
       }
@@ -1364,6 +1463,9 @@ class AnnotationPage {
     drawInkStroke(ctx, stroke, {
       toCss: (x, y) => this.toCss(x, y),
       zoom: this.zoom,
+      // 荧光笔由实时层画布的 CSS mix-blend-mode/opacity 统一合成，
+      // 否则虚线等非增量样式的实时预览会在抬笔提交时跳变。
+      plain: stroke.tool === 'highlighter',
     });
   }
 
@@ -1463,7 +1565,9 @@ class AnnotationPage {
     ctx.strokeStyle = stroke.color;
     ctx.fillStyle = stroke.color;
     if (isHighlighter) {
-      ctx.globalCompositeOperation = 'multiply';
+      // 荧光笔已经画在独立的子画布上，由画布 CSS mix-blend-mode: multiply 负责
+      // 与下方图片/批注相乘；画布内部用正常叠加 + 每条笔迹自身透明度即可。
+      ctx.globalCompositeOperation = 'source-over';
       ctx.globalAlpha = Math.min(1, Math.max(0.05, stroke.opacity ?? 0.4));
     }
     if (points.length === 1) {
@@ -1513,7 +1617,7 @@ class AnnotationPage {
     if (!host) return;
     const canvas = document.createElement('canvas');
     canvas.className = 'annotation-active-arrow';
-    canvas.style.zIndex = '100001';
+    canvas.style.zIndex = '10000001';
     canvas.style.pointerEvents = 'none';
     entry.arrowCanvas = canvas;
     entry.arrowCtx = canvas.getContext('2d');
@@ -1612,20 +1716,30 @@ class AnnotationPage {
       // 当前已画出的部分仍先做局部擦除，保证光标下立即消失。
       if (this.#paintQueue.has(tile) || tile.paint) this.#queueTilePaint(tile);
       const strokes = this.orderedStrokesInCssRect(clip);
-      // 恢复笔迹时，某个 group 的层可能先前已被释放（例如荧光笔层被清空）；
-      // 先把本次需要画的所有 group 层补出来，再统一裁剪重画。
-      for (const stroke of strokes) this.#tileLayer(tile, this.#groupForStroke(stroke));
+      // 新恢复/新插入但尚未归层的笔迹（撤销、克隆、下层插入等）：不要用局部相交集合
+      // 重新分段，直接排队整块重画，保证子层映射与整块顺序一致。
+      if (strokes.some((stroke) => !tile.strokeLayers.has(stroke.id))) {
+        this.#queueTilePaint(tile);
+        continue;
+      }
+      const items = strokes.map((stroke) => ({
+        stroke,
+        ...tile.strokeLayers.get(stroke.id),
+      }));
+      for (const item of items) {
+        this.#tileLayer(tile, item.band, item.run, item.kind);
+      }
       if (!tile.layers.size) continue;
-      for (const [group, layer] of [...tile.layers]) {
+      for (const layer of [...tile.layers.values()]) {
         const ctx = layer.ctx;
         ctx.save();
         ctx.beginPath();
         ctx.rect(clip.x, clip.y, clip.width, clip.height);
         ctx.clip();
         ctx.clearRect(clip.x, clip.y, clip.width, clip.height);
-        for (const stroke of strokes) {
-          if (this.#groupForStroke(stroke) !== group) continue;
-          this.#drawHistoryStroke(ctx, stroke);
+        for (const item of items) {
+          const target = tile.layers.get(item.key);
+          if (target === layer) this.#drawHistoryStroke(ctx, item.stroke);
         }
         ctx.restore();
       }
@@ -1689,21 +1803,26 @@ class AnnotationPage {
     this.#paintQueue.clear();
     for (const tile of this.#tiles.values()) {
       tile.paint = null;
-      const strokes = this.orderedStrokesInCssRect(tile.rect);
-      const groups = new Set();
-      for (const stroke of strokes) groups.add(this.#groupForStroke(stroke));
-      for (const [group, layer] of [...tile.layers]) {
-        if (!groups.has(group)) {
+      const items = this.#tileItems(tile);
+      this.#rememberTileLayers(tile, items);
+      const keys = new Set(items.map((item) => item.key));
+      for (const [key, layer] of [...tile.layers]) {
+        if (!keys.has(key)) {
           layer.canvas.width = 0;
           layer.canvas.height = 0;
           layer.canvas.remove();
-          tile.layers.delete(group);
+          tile.layers.delete(key);
         }
       }
-      for (const group of groups) this.#clearTileLayer(this.#tileLayer(tile, group));
-      for (const stroke of strokes) {
-        const layer = this.#tileLayer(tile, this.#groupForStroke(stroke));
-        this.#drawHistoryStroke(layer.ctx, stroke);
+      // 同一子层会被多个 item 命中，清空一次后统一按顺序绘制。
+      const cleared = new Set();
+      for (const item of items) {
+        const layer = this.#tileLayer(tile, item.band, item.run, item.kind);
+        if (!cleared.has(item.key)) {
+          this.#clearTileLayer(layer);
+          cleared.add(item.key);
+        }
+        this.#drawHistoryStroke(layer.ctx, item.stroke);
       }
     }
   }
@@ -1816,10 +1935,11 @@ class AnnotationPage {
   /** 实时层：增量 / 脏矩形重画某条笔画（entry = 该笔画独占的实时层） */
   #applyActiveLayerStyle(entry, stroke) {
     if (!entry?.canvas) return;
-    const layerBlend =
-      stroke.tool === 'highlighter' && this.#isIncrementalEligible(stroke);
-    entry.canvas.style.mixBlendMode = layerBlend ? 'multiply' : '';
-    entry.canvas.style.opacity = layerBlend ? String(Math.min(1, Math.max(0.05, stroke.opacity ?? 0.4))) : '';
+    const isHighlighter = stroke.tool === 'highlighter';
+    entry.canvas.style.mixBlendMode = isHighlighter ? 'multiply' : '';
+    entry.canvas.style.opacity = isHighlighter
+      ? String(Math.min(1, Math.max(0.05, stroke.opacity ?? 0.4)))
+      : '';
   }
 
   drawActiveStrokeOn(entry, stroke) {
@@ -2692,22 +2812,40 @@ export class Annotator {
     this.#notify();
   }
 
-  /** 清空某一页的全部批注（笔迹 + 图片，可撤销：混合时合成为一个 CompositeCommand） */
-  clearPage(pageNumber) {
+  /**
+   * 按橡皮擦当前作用域清空某一页的批注（普通笔迹/荧光笔/图片可分别开关）。
+   * 只移除命中作用域的批注，其余保留；混合类型合成为一个可撤销的 CompositeCommand。
+   */
+  clearPage(pageNumber, scope = null) {
     const pageIndex = Math.max(0, Math.trunc(Number(pageNumber)) - 1);
+    const activeScope =
+      scope && typeof scope === 'object'
+        ? {
+            pen: scope.pen !== false,
+            highlighter: scope.highlighter !== false,
+            image: !!scope.image,
+          }
+        : this.getScope('eraser');
     const list = this.#strokesByPage.get(pageIndex) || [];
     const imageList = this.#imagesByPage.get(pageIndex) || [];
-    if (list.length === 0 && imageList.length === 0) return false;
+    const strokeEntries = [];
+    list.forEach((stroke, index) => {
+      const included =
+        stroke.tool === 'highlighter' ? activeScope.highlighter : activeScope.pen;
+      if (included) strokeEntries.push({ stroke, index });
+    });
+    const imageEntries = activeScope.image
+      ? imageList.map((image, index) => ({ image, index }))
+      : [];
+    if (strokeEntries.length === 0 && imageEntries.length === 0) return false;
     this.finishActiveGesture();
     this.#selection?.clear();
     const commands = [];
-    if (list.length) {
-      const entries = list.map((stroke, index) => ({ stroke, index }));
-      commands.push(new EraseStrokesCommand({ pageIndex, entries }));
+    if (strokeEntries.length) {
+      commands.push(new EraseStrokesCommand({ pageIndex, entries: strokeEntries }));
     }
-    if (imageList.length) {
-      const entries = imageList.map((image, index) => ({ image, index }));
-      commands.push(new RemoveImagesCommand({ pageIndex, entries }));
+    if (imageEntries.length) {
+      commands.push(new RemoveImagesCommand({ pageIndex, entries: imageEntries }));
     }
     this.#history.execute(
       commands.length === 1 ? commands[0] : new CompositeCommand({ pageIndex, commands })
@@ -2947,8 +3085,14 @@ export class Annotator {
       naturalHeight: prepared.naturalHeight || previousMeta.naturalHeight,
     };
     delete meta.placeholder;
+    const rect = imageRectForReplacement(
+      before.rect,
+      prepared.naturalWidth || meta.naturalWidth,
+      prepared.naturalHeight || meta.naturalHeight
+    );
     const after = {
       ...before,
+      rect,
       imageData: { ...prepared.imageData },
       meta,
     };
@@ -3521,26 +3665,42 @@ export class Annotator {
     return max;
   }
 
-  #minNonHighlighterZ(pageIndex) {
-    let min = Infinity;
-    for (const stroke of this.#strokesByPage.get(pageIndex) || []) {
-      if (stroke.tool === 'highlighter') continue;
-      min = Math.min(min, this.#strokeZ(stroke));
-    }
-    for (const image of this.#imagesByPage.get(pageIndex) || []) {
-      min = Math.min(min, this.#imageZ(image));
-    }
-    return min;
-  }
-
   /**
    * 新内容默认追加到最顶层。荧光笔保留“叠放：下方”设置时，把新荧光笔放到
-   * 所有非荧光笔批注的下方（仍高于已有下置荧光笔），但同样走统一的 zIndex。
+   * 图片上方、普通笔迹下方（并高于已有下置荧光笔），但同样走统一的 zIndex。
    */
   #allocateZIndex(pageIndex, tool) {
     if (tool === 'highlighter' && this.#tools.highlighter.layerOrder === 'below') {
-      const minOther = this.#minNonHighlighterZ(pageIndex);
-      if (Number.isFinite(minOther)) return minOther - 0.5;
+      // “下方”= 图片上方、笔记（普通笔迹）下方。
+      // 先找图片的最高层与普通笔迹的最低层；已有“下置荧光笔”作为下界，
+      // 让新荧光笔位于图片/旧下置荧光笔之上、笔记之下。
+      const strokes = this.#strokesByPage.get(pageIndex) || [];
+      const images = this.#imagesByPage.get(pageIndex) || [];
+      let maxImageZ = -Infinity;
+      for (const image of images) {
+        maxImageZ = Math.max(maxImageZ, this.#imageZ(image));
+      }
+      let minPenZ = Infinity;
+      for (const stroke of strokes) {
+        if (stroke.tool === 'highlighter') continue;
+        minPenZ = Math.min(minPenZ, this.#strokeZ(stroke));
+      }
+      let lower = maxImageZ;
+      for (const stroke of strokes) {
+        if (stroke.tool !== 'highlighter') continue;
+        const z = this.#strokeZ(stroke);
+        if (z < minPenZ) lower = Math.max(lower, z);
+      }
+      if (Number.isFinite(minPenZ)) {
+        if (Number.isFinite(lower) && lower < minPenZ) {
+          const mid = lower + (minPenZ - lower) / 2;
+          if (mid > lower && mid < minPenZ) return mid;
+        }
+        // 图片被手动放到笔迹上方时无法同时满足两个条件，以“笔记下方”为准。
+        return minPenZ - 0.5;
+      }
+      if (Number.isFinite(lower)) return lower + 0.5;
+      // 页面没有任何笔迹与图片：新内容落到最上层。
     }
     const max = this.#maxPageZ(pageIndex);
     return Number.isFinite(max) ? max + 1 : 0;

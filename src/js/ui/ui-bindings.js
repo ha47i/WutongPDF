@@ -2924,8 +2924,8 @@ export function initUiBindings(app) {
         }
         reset();
         const page = app.viewer.currentPage;
-        if (app.annotator.clearPage(page)) showToast('已清除本页笔记（可撤销）');
-        else showToast('本页没有可清除的笔记');
+        if (app.annotator.clearPage(page)) showToast('已按作用域清除本页批注（可撤销）');
+        else showToast('当前作用域内没有可清除的批注');
       });
     }
 

@@ -393,6 +393,28 @@
       color: rgba(0, 0, 0, 0.45);
       white-space: nowrap;
     }
+    /* 作用域开关：默认一行两个，容器过窄放不下两项时自动换为一行一个 */
+    .scope-row {
+      align-items: flex-start;
+    }
+    .scope-row > .lbl {
+      padding-top: 5px;
+    }
+    .scope-options {
+      flex: 1;
+      min-width: 0;
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 8px 12px;
+    }
+    .scope-option {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex: 1 1 90px;
+      min-width: max-content;
+    }
 
     input[type=range] {
       flex: 1;

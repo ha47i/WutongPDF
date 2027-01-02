@@ -267,11 +267,14 @@ export async function createPlaceholderImageAnnotation({
   centerY,
 } = {}) {
   const prepared = await loadPlaceholderPrepared();
+  // 默认占位图边长减半 → 显示面积为原来的 1/4，避免落点图片过大挡住页面。
   const rect = initialImageRect({
     naturalWidth: prepared.naturalWidth,
     naturalHeight: prepared.naturalHeight,
     pageWidth,
     pageHeight,
+    maxWidthRatio: 0.55 * 0.5,
+    maxHeightRatio: 0.55 * 0.5,
   });
   const maxX = Math.max(0, Number(pageWidth) - rect.width);
   const maxY = Math.max(0, Number(pageHeight) - rect.height);

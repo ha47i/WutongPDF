@@ -388,7 +388,7 @@ body {
 
 /* 实时绘制层：唯一接收 pointer 事件的一层（永远在最上） */
 .annotation-active {
-  z-index: 100000;
+  z-index: 10000000;
   pointer-events: auto;
   /* 禁止浏览器默认触控行为：单指书写、双指交给 viewer 捏合缩放 */
   touch-action: none;
@@ -1305,7 +1305,7 @@ body.tool-select .annotation-active {
 .annotation-selection-overlay {
   position: absolute;
   inset: 0;
-  z-index: 200000;
+  z-index: 20000000;
   overflow: visible;
   pointer-events: none;
 }

@@ -280,9 +280,13 @@
     <div class="p-body" data-p="4">
       <div class="row"> <span class="lbl">半径</span> <input type="range" min="4" max="40" step="1" value="12"> <span class="val">12.0</span>
       </div>
-      <div class="row" style="margin-top:0"> <span class="lbl">作用域</span> <button type="button" class="switch on" data-scope-tool="eraser" data-scope="pen" aria-pressed="true"></button> <span class="switch-desc">普通笔迹</span> </div>
-      <div class="row"> <span class="lbl"></span> <button type="button" class="switch on" data-scope-tool="eraser" data-scope="highlighter" aria-pressed="true"></button> <span class="switch-desc">荧光笔迹</span> </div>
-      <div class="row"> <span class="lbl"></span> <button type="button" class="switch" data-scope-tool="eraser" data-scope="image" aria-pressed="false"></button> <span class="switch-desc">图片批注</span> </div>
+      <div class="row scope-row" style="margin-top:0"> <span class="lbl">作用域</span>
+        <div class="scope-options">
+          <div class="scope-option"><button type="button" class="switch on" data-scope-tool="eraser" data-scope="pen" aria-pressed="true"></button><span class="switch-desc">普通笔迹</span></div>
+          <div class="scope-option"><button type="button" class="switch on" data-scope-tool="eraser" data-scope="highlighter" aria-pressed="true"></button><span class="switch-desc">荧光笔迹</span></div>
+          <div class="scope-option"><button type="button" class="switch" data-scope-tool="eraser" data-scope="image" aria-pressed="false"></button><span class="switch-desc">图片批注</span></div>
+        </div>
+      </div>
       <button class="danger">清除整页</button>
       <p class="hint">按作用域擦除对应批注，不影响页面内容</p>
     </div>
@@ -291,9 +295,13 @@
       <div class="row" style="margin-top: 0;"> <span class="lbl">方式</span>
         <div class="seg selection-mode-seg"><button class="on" data-select-mode="rect">矩形选择</button><button data-select-mode="lasso">画圈选择</button></div>
       </div>
-      <div class="row"> <span class="lbl">作用域</span> <button type="button" class="switch on" data-scope-tool="select" data-scope="pen" aria-pressed="true"></button> <span class="switch-desc">普通笔迹</span> </div>
-      <div class="row"> <span class="lbl"></span> <button type="button" class="switch on" data-scope-tool="select" data-scope="highlighter" aria-pressed="true"></button> <span class="switch-desc">荧光笔迹</span> </div>
-      <div class="row"> <span class="lbl"></span> <button type="button" class="switch" data-scope-tool="select" data-scope="image" aria-pressed="false"></button> <span class="switch-desc">图片批注</span> </div>
+      <div class="row scope-row"> <span class="lbl">作用域</span>
+        <div class="scope-options">
+          <div class="scope-option"><button type="button" class="switch on" data-scope-tool="select" data-scope="pen" aria-pressed="true"></button><span class="switch-desc">普通笔迹</span></div>
+          <div class="scope-option"><button type="button" class="switch on" data-scope-tool="select" data-scope="highlighter" aria-pressed="true"></button><span class="switch-desc">荧光笔迹</span></div>
+          <div class="scope-option"><button type="button" class="switch" data-scope-tool="select" data-scope="image" aria-pressed="false"></button><span class="switch-desc">图片批注</span></div>
+        </div>
+      </div>
       <p class="hint">在画布上拖出矩形或圈出区域，选中后可在蓝色边框下方的菜单里批量调整；拖动选框可移动。图片批注仍可单击选择。</p>
     </div>
   </div>

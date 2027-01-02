@@ -558,6 +558,9 @@ export class AnnotateSelection {
     this.#syncInteractionBusy();
     layer.capturePointer(event.pointerId);
     this.#hideMenu();
+    // 选框/蓝色描边必须挂在“本次拉框所在的页面层”上；只创建一次 overlay 后
+    // 复用根节点，否则滚动到下一页再拉框时蓝色选框仍留在上一页。
+    this.#ensureOverlay(layer);
     if (this.#root) {
       this.#root.classList.remove('is-empty');
       this.#root.classList.add('is-marquee');
@@ -576,7 +579,7 @@ export class AnnotateSelection {
   }
 
   #updateMarqueeFrame(gesture) {
-    if (!this.#marqueeSvg) this.#ensureOverlay(gesture.layer);
+    this.#ensureOverlay(gesture.layer);
     if (!this.#marqueeSvg) return;
     this.#root?.classList.remove('is-empty');
     this.#root?.classList.add('is-marquee');
@@ -1785,7 +1788,15 @@ export class AnnotateSelection {
     if (this.#pageIndex < 0) return null;
     const layer = this.#annotator.getLayerForPage(this.#pageIndex);
     if (!layer || !layer.ready) return null;
-    if (mount && (!this.#root || !this.#root.isConnected || this.#layer !== layer)) {
+    // 不能只看 #layer：部分入口（全选/点击选中/跨页移动）会先把 #layer 设为当前页，
+    // 但 overlay 根节点仍挂在上一页的容器里；必须检查父节点，否则蓝色选框会画在上一页。
+    if (
+      mount &&
+      (!this.#root ||
+        !this.#root.isConnected ||
+        this.#layer !== layer ||
+        this.#root.parentElement !== layer.container)
+    ) {
       this.#layer = layer;
       this.#ensureOverlay(layer);
     }
@@ -2135,7 +2146,14 @@ export class AnnotateSelection {
 
   #hideMenu() {
     this.#menuVisible = false;
-    this.#menu?.classList.remove('open');
+    const menu = this.#menu;
+    if (!menu) return;
+    menu.classList.remove('open');
+    // 不可见的菜单绝不允许再接收点击：显式同步 visibility / pointer-events，
+    // 避免“看不到菜单但还能凭空点到按钮”的幽灵点击。
+    menu.style.visibility = 'hidden';
+    menu.style.pointerEvents = 'none';
+    menu.setAttribute('aria-hidden', 'true');
   }
 
   #showMenu() {
@@ -2145,12 +2163,15 @@ export class AnnotateSelection {
   }
 
   #layoutMenu() {
-    if (!this.#menu) return;
+    const menu = this.#menu;
+    if (!menu) return;
     if (!this.#menuVisible || !this.#hasSelection() || !this.#box || !this.#layer || this.#gesture) {
-      this.#menu.classList.remove('open');
+      menu.classList.remove('open');
+      menu.style.visibility = 'hidden';
+      menu.style.pointerEvents = 'none';
+      menu.setAttribute('aria-hidden', 'true');
       return;
     }
-    const menu = this.#menu;
     const maxWidth = Math.max(220, Math.min(300, window.innerWidth - MENU_MARGIN * 2));
     menu.style.boxSizing = 'border-box';
     menu.style.display = 'flex';
@@ -2166,6 +2187,7 @@ export class AnnotateSelection {
     menu.style.left = '0px';
     menu.style.top = '0px';
     menu.style.visibility = 'hidden';
+    menu.style.pointerEvents = 'none';
     menu.classList.add('open');
     const width = Math.min(menu.offsetWidth || maxWidth, maxWidth);
     const height = menu.offsetHeight;
@@ -2229,6 +2251,8 @@ export class AnnotateSelection {
     menu.style.left = `${Math.round(chosen.left)}px`;
     menu.style.top = `${Math.round(chosen.top)}px`;
     menu.style.visibility = 'visible';
+    menu.style.pointerEvents = 'auto';
+    menu.setAttribute('aria-hidden', 'false');
   }
 
   #scheduleMenuLayout() {
@@ -2331,6 +2355,9 @@ export class AnnotateSelection {
     const group = prop === 'alt' ? 'image' : this.#popoverGroup;
     this.#popoverGroup = group;
     popover.dataset.target = prop;
+    // “移动到指定页”沿用“跳至”弹窗的 top-popover 外观变量（定位仍由选区面板布局接管）。
+    popover.classList.toggle('top-panel', prop === 'move-page');
+    popover.classList.toggle('top-popover', prop === 'move-page');
 
     const head = document.createElement('div');
     head.className = 'p-head';
@@ -2349,36 +2376,42 @@ export class AnnotateSelection {
     const body = document.createElement('div');
     body.className = 'p-body show';
     if (prop === 'move-page') {
-      const pageCount = this.#annotator.engine?.pageCount || 0;
+      const pageCount = Math.max(1, this.#annotator.engine?.pageCount || 1);
       const currentPage = this.#pageIndex + 1;
       const defaultPage = currentPage < pageCount ? currentPage + 1 : Math.max(1, currentPage - 1);
-      const row = document.createElement('label');
+      // 与“跳至”面板保持同一套控件与交互：文本输入 + 按钮 + 滑块 + 提示。
+      const row = document.createElement('div');
       row.className = 'row';
-      const label = document.createElement('span');
-      label.className = 'lbl';
-      label.textContent = '页码';
+      row.style.marginTop = '0';
       const input = document.createElement('input');
-      input.type = 'number';
-      input.min = '1';
-      input.max = String(Math.max(1, pageCount));
-      input.step = '1';
+      input.type = 'text';
+      input.className = 'top-input selection-move-page-input';
+      input.inputMode = 'numeric';
+      input.placeholder = `页码 1 - ${pageCount}`;
       input.value = String(defaultPage);
-      input.className = 'selection-move-page-input';
-      input.style.flex = '1';
-      input.style.minWidth = '0';
       input.setAttribute('aria-label', '目标页码');
-      row.append(label, input);
-      const hint = document.createElement('p');
-      hint.className = 'hint';
-      hint.textContent = `移动到第 1–${pageCount} 页中的指定页（当前第 ${currentPage} 页），内容位置保持不变。`;
-      const actions = document.createElement('div');
-      actions.className = 'row';
-      actions.style.justifyContent = 'flex-end';
-      actions.style.margin = '8px 0 0';
       const apply = document.createElement('button');
       apply.type = 'button';
       apply.className = 'btn-primary selection-move-page-apply';
-      apply.textContent = '应用';
+      apply.textContent = '移动';
+      row.append(input, apply);
+      const sliderRow = document.createElement('div');
+      sliderRow.className = 'row jump-slider-row';
+      const slider = document.createElement('input');
+      slider.type = 'range';
+      slider.className = 'selection-move-page-slider';
+      slider.min = '1';
+      slider.max = String(pageCount);
+      slider.step = '1';
+      slider.value = String(defaultPage);
+      slider.setAttribute('aria-label', '快速选择目标页码');
+      const sliderVal = document.createElement('span');
+      sliderVal.className = 'val selection-move-page-val';
+      sliderVal.textContent = String(defaultPage);
+      sliderRow.append(slider, sliderVal);
+      const hint = document.createElement('p');
+      hint.className = 'hint';
+      hint.textContent = `只支持输入页码，回车快捷移动（当前第 ${currentPage} 页）。`;
       const submit = () => {
         const value = Number.parseInt(input.value, 10);
         if (!Number.isInteger(value) || value < 1 || value > pageCount) {
@@ -2401,8 +2434,19 @@ export class AnnotateSelection {
           submit();
         }
       });
-      actions.appendChild(apply);
-      body.append(row, hint, actions);
+      slider.addEventListener('input', () => {
+        const page = Math.max(1, Math.min(pageCount, Number(slider.value) || 1));
+        input.value = String(page);
+        sliderVal.textContent = String(page);
+        // 与“跳至”面板一致：滑块只更新输入框，等点击“移动”或回车后才执行。
+      });
+      input.addEventListener('input', () => {
+        const page = Number.parseInt(input.value, 10);
+        if (!Number.isFinite(page)) return;
+        slider.value = String(Math.min(pageCount, Math.max(1, page)));
+        sliderVal.textContent = slider.value;
+      });
+      body.append(row, sliderRow, hint);
       popover.replaceChildren(head, body);
       return;
     }

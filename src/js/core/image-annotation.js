@@ -600,6 +600,24 @@ export function initialImageRect({
   };
 }
 
+/**
+ * 替换图片时只修正长宽比：保持当前显示宽度与中心点，按新图片的宽高比重算高度。
+ * 位置/旋转/层级等由调用方保留；无法取得新图片尺寸时原样返回。
+ */
+export function imageRectForReplacement(rect, naturalWidth, naturalHeight) {
+  if (!rect || !(Number(rect.width) > 0) || !(Number(rect.height) > 0)) {
+    return rect ? { ...rect } : rect;
+  }
+  const nw = Number(naturalWidth);
+  const nh = Number(naturalHeight);
+  if (!Number.isFinite(nw) || !Number.isFinite(nh) || nw <= 0 || nh <= 0) {
+    return { ...rect };
+  }
+  const nextHeight = rect.width * (nh / nw);
+  const centerY = rect.y + rect.height / 2;
+  return { ...rect, y: centerY - nextHeight / 2, height: nextHeight };
+}
+
 /** 用于缩略/元数据的图片自然尺寸，来自 meta；未知时返回 null。 */
 export function imageNaturalSize(annotation) {
   const width = Number(annotation?.meta?.naturalWidth);
