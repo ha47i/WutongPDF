@@ -550,6 +550,23 @@ async function openUrl(url, label, options = {}) {
  */
 async function createNewAnnotationDocument(ratioKey) {
   if (pdfBusy || modeController.busy) return false;
+  // Welcome.pdf：行为与旧版相同，直接在 Welcome 文档上进入批注模式。
+  if (ratioKey === 'welcome') {
+    if (!isWelcomeDocument) {
+      setStatus('当前不是默认 Welcome 文档，无法直接批注 Welcome.pdf');
+      return false;
+    }
+    try {
+      if (!modeController.isAnnotating) {
+        await modeController.enter({ beforeSwitch: prepareStage8ForAnnotate });
+      }
+      return true;
+    } catch (error) {
+      console.error('[new-doc] 批注 Welcome.pdf 失败', error);
+      setStatus(`进入批注模式失败：${error?.message || error}`);
+      return false;
+    }
+  }
   const template = NEW_DOCUMENT_TEMPLATES[ratioKey];
   if (!template) return false;
   if (!isWelcomeDocument) {

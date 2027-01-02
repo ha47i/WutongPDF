@@ -219,7 +219,7 @@ export function initUiBindings(app) {
       });
     }
     if (ui.newDocPanel?.classList.contains('open')) {
-      positionCentered(ui.newDocPanel, ui.btnAnnot, { offset: 10, translateX: true });
+      positionCentered(ui.newDocPanel, ui.btnAnnot, { offset: 8 });
     }
     if (ui.searchPanel?.classList.contains('open')) {
       positionCentered(ui.searchPanel, resolveAnchor(state.searchAnchor, ui.btnMore), {

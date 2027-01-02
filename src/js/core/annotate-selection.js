@@ -2309,6 +2309,8 @@ export class AnnotateSelection {
       button.style.flex = '0 0 auto';
       button.addEventListener('pointerdown', (event) => {
         event.stopPropagation();
+        // 记录真实落在按钮上的按压开始时间；用来区分触摸屏兼容事件产生的延迟 click。
+        button.__pressStartedAt = performance.now();
         button.classList.add('pressed');
       });
       const release = () => {
@@ -2316,11 +2318,26 @@ export class AnnotateSelection {
           if (button.getAttribute('aria-pressed') !== 'true') button.classList.remove('pressed');
         }, 100);
       };
-      button.addEventListener('pointerup', release);
+      button.addEventListener('pointerup', (event) => {
+        const startedAt = Number(button.__pressStartedAt) || 0;
+        release();
+        if (event.pointerType === 'mouse' && event.button !== 0) return;
+        if (!startedAt || performance.now() - startedAt > 2000) return;
+        button.__pressStartedAt = 0;
+        event.preventDefault();
+        event.stopPropagation();
+        // 指针点击在 pointerup 直接执行；click 仅保留给键盘/辅助技术，避免触摸屏
+        // 补发的兼容 click 命中刚出现的菜单按钮。
+        this.#handleMenuAction(item.action);
+      });
       button.addEventListener('pointercancel', release);
+      button.addEventListener('pointercancel', () => {
+        button.__pressStartedAt = 0;
+      });
       button.addEventListener('click', (event) => {
         event.preventDefault();
         event.stopPropagation();
+        if (event.detail !== 0) return;
         this.#handleMenuAction(item.action);
       });
       menu.appendChild(button);
