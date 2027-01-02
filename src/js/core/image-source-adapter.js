@@ -223,3 +223,76 @@ export async function createImageAnnotationFromBlob(
     },
   });
 }
+
+/* ---------------- 默认占位图片（主工具栏“图片”模式） ---------------- */
+
+let placeholderPromise = null;
+
+function placeholderAssetUrl() {
+  const url = new URL('../../assets/placeholder.jpg', import.meta.url);
+  // 继承入口资源版本，避免默认占位图被旧缓存替换
+  url.search = new URL(import.meta.url).search;
+  return url;
+}
+
+async function loadPlaceholderPrepared() {
+  if (!placeholderPromise) {
+    placeholderPromise = (async () => {
+      const response = await fetch(placeholderAssetUrl(), { cache: 'no-store' });
+      if (!response.ok) throw new Error('无法加载默认占位图片');
+      const blob = await response.blob();
+      return readImageFile(blob, { fileName: 'placeholder.jpg' });
+    })().catch((error) => {
+      placeholderPromise = null;
+      throw error;
+    });
+  }
+  return placeholderPromise;
+}
+
+/** 预热默认占位图（进入批注模式/初始化时调用，首次点击无需等待磁盘/网络）。 */
+export function preloadPlaceholderImage() {
+  return loadPlaceholderPrepared().catch(() => null);
+}
+
+/**
+ * 图片工具落点创建：使用 assets/placeholder.jpg，以用户点击位置为图片中心，
+ * 保持原始宽高比和初始最大尺寸，并夹在页面范围内。
+ */
+export async function createPlaceholderImageAnnotation({
+  pageIndex,
+  pageWidth,
+  pageHeight,
+  centerX,
+  centerY,
+} = {}) {
+  const prepared = await loadPlaceholderPrepared();
+  const rect = initialImageRect({
+    naturalWidth: prepared.naturalWidth,
+    naturalHeight: prepared.naturalHeight,
+    pageWidth,
+    pageHeight,
+  });
+  const maxX = Math.max(0, Number(pageWidth) - rect.width);
+  const maxY = Math.max(0, Number(pageHeight) - rect.height);
+  rect.x = Math.min(Math.max(Number(centerX) - rect.width / 2, 0), maxX);
+  rect.y = Math.min(Math.max(Number(centerY) - rect.height / 2, 0), maxY);
+  return createImageAnnotation({
+    pageIndex,
+    sourceType: 'uploaded-image',
+    imageData: prepared.imageData,
+    rect,
+    rotation: 0,
+    opacity: 1,
+    zIndex: 0,
+    altText: '',
+    meta: {
+      originalFileName: 'placeholder.jpg',
+      mimeType: prepared.mimeType,
+      originalMimeType: prepared.originalMimeType,
+      naturalWidth: prepared.naturalWidth,
+      naturalHeight: prepared.naturalHeight,
+      placeholder: true,
+    },
+  });
+}

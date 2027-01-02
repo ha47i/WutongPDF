@@ -83,8 +83,10 @@ export const TOOL_DEFAULTS = {
     opacity: 0.4,
     layerOrder: 'below', // 默认压在普通笔迹下面
   },
-  eraser: { radius: 12 },
-  select: { mode: 'rect' },
+  // 作用域：只控制框选/擦除命中；选择模式下图片批注始终可以单击选中。
+  eraser: { radius: 12, scope: { pen: true, highlighter: true, image: false } },
+  select: { mode: 'rect', scope: { pen: true, highlighter: true, image: false } },
+  image: {},
   // 手工具的设置：只描述“当前是笔/荧光笔/擦除时，多指怎么操作”
   hand: { multiTouch: 'zoom-pan' },
 };
@@ -124,7 +126,7 @@ export function mergeLimits(input) {
 }
 
 /** 所有工具模式（批注工具栏） */
-export const TOOLS = ['hand', 'pen', 'highlighter', 'eraser', 'select'];
+export const TOOLS = ['hand', 'pen', 'highlighter', 'eraser', 'select', 'image'];
 
 /** 生成笔画 id（浏览器支持 randomUUID 就用它） */
 export function createStrokeId() {
@@ -156,6 +158,8 @@ export function createInkStroke({ id, pageIndex, tool, settings, points }) {
     color: settings.color,
     width: settings.width,
     opacity: isHighlighter ? settings.opacity : 1,
+    // 统一层级：笔迹与图片共用 zIndex；真正的序号由 Annotator 新建时分配。
+    zIndex: 0,
   };
 }
 

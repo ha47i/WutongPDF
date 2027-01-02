@@ -12,6 +12,7 @@ import {
 import {
   AddStrokesCommand,
   ModifyStrokesCommand,
+  MoveAnnotationsCommand,
 } from '../src/js/core/annotate-history.js';
 import {
   captureStrokeSnapshot,
@@ -28,8 +29,19 @@ import {
 
 test('selection tools: 选择模式与矩形/画圈方式已注册', () => {
   assert.ok(TOOLS.includes('select'));
+  assert.ok(TOOLS.includes('image'));
   assert.deepEqual(SELECTION_MODES, ['rect', 'lasso']);
   assert.equal(TOOL_DEFAULTS.select.mode, 'rect');
+});
+
+test('selection tools: 选择/擦除作用域默认普通笔迹与荧光笔开启、图片关闭', () => {
+  for (const tool of ['select', 'eraser']) {
+    assert.deepEqual(TOOL_DEFAULTS[tool].scope, {
+      pen: true,
+      highlighter: true,
+      image: false,
+    });
+  }
 });
 
 test('geometry: normalizeRect 支持反向拖拽并始终返回正向矩形', () => {
@@ -141,6 +153,108 @@ test('history: AddStrokesCommand 批量新增/撤销调用对应原子操作', (
     ['add', 2, ['a', 'b']],
     ['remove', 2, ['a', 'b']],
   ]);
+});
+
+test('history: MoveAnnotationsCommand 跨页保留相对层级并精确撤销/重做', () => {
+  const pages = {
+    0: {
+      strokes: [
+        { id: 's0', pageIndex: 0, zIndex: 0 },
+        { id: 's1', pageIndex: 0, zIndex: 1, tool: 'highlighter' },
+      ],
+      images: [{ id: 'i0', pageIndex: 0, zIndex: 0.5 }],
+    },
+    1: {
+      strokes: [{ id: 't0', pageIndex: 1, zIndex: 5 }],
+      images: [],
+    },
+  };
+  const annotator = {
+    strokeZIndex: (stroke) => Number(stroke.zIndex) || 0,
+    imageZIndex: (image) => Number(image.zIndex) || 0,
+    pageMaxZIndex(pageIndex) {
+      const zs = [
+        ...pages[pageIndex].strokes.map((item) => Number(item.zIndex) || 0),
+        ...pages[pageIndex].images.map((item) => Number(item.zIndex) || 0),
+      ];
+      return zs.length ? Math.max(...zs) : -Infinity;
+    },
+    applyRemoveStrokes(pageIndex, ids) {
+      const removed = [];
+      pages[pageIndex].strokes = pages[pageIndex].strokes.filter((item) => {
+        if (!ids.includes(item.id)) return true;
+        removed.push(item);
+        return false;
+      });
+      return removed;
+    },
+    applyRestoreStrokes(pageIndex, entries) {
+      for (const entry of [...entries].sort((a, b) => a.index - b.index)) {
+        pages[pageIndex].strokes.splice(entry.index, 0, entry.stroke);
+      }
+    },
+    applyAddStrokes(pageIndex, list) {
+      pages[pageIndex].strokes.push(...list);
+    },
+    applyRemoveImages(pageIndex, ids) {
+      const removed = [];
+      pages[pageIndex].images = pages[pageIndex].images.filter((item) => {
+        if (!ids.includes(item.id)) return true;
+        removed.push(item);
+        return false;
+      });
+      return removed;
+    },
+    applyRestoreImages(pageIndex, entries) {
+      for (const entry of [...entries].sort((a, b) => a.index - b.index)) {
+        pages[pageIndex].images.splice(entry.index, 0, entry.image);
+      }
+    },
+    applyAddImages(pageIndex, list) {
+      pages[pageIndex].images.push(...list);
+    },
+  };
+  const [s0, s1] = pages[0].strokes;
+  const [i0] = pages[0].images;
+  const command = new MoveAnnotationsCommand({
+    fromPageIndex: 0,
+    toPageIndex: 1,
+    strokeEntries: [
+      { stroke: s0, index: 0, zIndex: 0 },
+      { stroke: s1, index: 1, zIndex: 1 },
+    ],
+    imageEntries: [{ image: i0, index: 0, zIndex: 0.5 }],
+  });
+
+  command.do(annotator);
+  assert.equal(pages[0].strokes.length, 0);
+  assert.equal(pages[0].images.length, 0);
+  assert.equal(pages[1].strokes.length, 3);
+  assert.deepEqual(
+    pages[1].strokes.map((item) => [item.id, item.zIndex]),
+    [['t0', 5], ['s0', 6], ['s1', 8]]
+  );
+  assert.deepEqual(pages[1].images.map((item) => [item.id, item.zIndex]), [['i0', 7]]);
+  assert.equal(i0.pageIndex, 1);
+
+  command.undo(annotator);
+  assert.deepEqual(
+    pages[0].strokes.map((item) => [item.id, item.zIndex, item.pageIndex]),
+    [['s0', 0, 0], ['s1', 1, 0]]
+  );
+  assert.deepEqual(
+    pages[0].images.map((item) => [item.id, item.zIndex, item.pageIndex]),
+    [['i0', 0.5, 0]]
+  );
+  assert.deepEqual(pages[1].strokes.map((item) => [item.id, item.zIndex]), [['t0', 5]]);
+  assert.equal(pages[1].images.length, 0);
+
+  command.do(annotator);
+  assert.deepEqual(
+    pages[1].strokes.map((item) => [item.id, item.zIndex]),
+    [['t0', 5], ['s0', 6], ['s1', 8]]
+  );
+  assert.deepEqual(pages[1].images.map((item) => [item.id, item.zIndex]), [['i0', 7]]);
 });
 
 test('render: 普通笔迹与荧光笔分别使用自己的透明度', () => {

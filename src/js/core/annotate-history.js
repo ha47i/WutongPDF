@@ -158,6 +158,111 @@ export class ModifyImagesCommand {
   }
 }
 
+/**
+ * 把选中的笔迹/图片从一个页面移动到另一个页面（可一步撤销）。
+ * 移动后统一追加到目标页最上层；撤销时按源页原数组下标、原 zIndex 精确还原。
+ * 只保存对象引用与下标，不复制任何几何或图片二进制。
+ */
+export class MoveAnnotationsCommand {
+  /**
+   * @param {{
+   *   fromPageIndex:number,
+   *   toPageIndex:number,
+   *   strokeEntries?:Array<{stroke:object, index:number, zIndex:number}>,
+   *   imageEntries?:Array<{image:object, index:number, zIndex:number}>
+   * }} options
+   */
+  constructor({ fromPageIndex, toPageIndex, strokeEntries = [], imageEntries = [] }) {
+    this.fromPageIndex = fromPageIndex;
+    this.toPageIndex = toPageIndex;
+    // CommandManager 用 pageIndex 处理“插入/删除页”的历史重映射
+    this.pageIndex = fromPageIndex;
+    this.strokeEntries = strokeEntries.map((entry) => ({
+      stroke: entry.stroke,
+      index: entry.index,
+      zIndex: Number.isFinite(Number(entry.zIndex)) ? Number(entry.zIndex) : 0,
+    }));
+    this.imageEntries = imageEntries.map((entry) => ({
+      image: entry.image,
+      index: entry.index,
+      zIndex: Number.isFinite(Number(entry.zIndex)) ? Number(entry.zIndex) : 0,
+    }));
+  }
+
+  do(annotator) {
+    const from = this.fromPageIndex;
+    const to = this.toPageIndex;
+    const strokes = this.strokeEntries;
+    const images = this.imageEntries;
+    if (strokes.length) {
+      annotator.applyRemoveStrokes(
+        from,
+        strokes.map((entry) => entry.stroke.id)
+      );
+    }
+    if (images.length) {
+      annotator.applyRemoveImages(
+        from,
+        images.map((entry) => entry.image.id)
+      );
+    }
+    // 迁移项保持原来的相对叠放顺序（统一 zIndex），整体落在目标页当前最上方。
+    const combined = [
+      ...strokes.map((entry) => ({ entry, kind: 'stroke', z: entry.zIndex, order: entry.index })),
+      ...images.map((entry) => ({ entry, kind: 'image', z: entry.zIndex, order: entry.index })),
+    ].sort((a, b) => a.z - b.z || (a.kind === b.kind ? a.order - b.order : a.kind === 'stroke' ? -1 : 1));
+    const maxZ = annotator.pageMaxZIndex?.(to);
+    let nextZ = Number.isFinite(maxZ) ? maxZ + 1 : 0;
+    for (const item of combined) {
+      if (item.kind === 'stroke') {
+        item.entry.stroke.pageIndex = to;
+        item.entry.stroke.zIndex = nextZ;
+      } else {
+        item.entry.image.pageIndex = to;
+        item.entry.image.zIndex = nextZ;
+      }
+      nextZ += 1;
+    }
+    const targetStrokes = strokes
+      .map((entry) => entry.stroke)
+      .sort((a, b) => annotator.strokeZIndex(a) - annotator.strokeZIndex(b));
+    const targetImages = images
+      .map((entry) => entry.image)
+      .sort((a, b) => annotator.imageZIndex(a) - annotator.imageZIndex(b));
+    if (targetStrokes.length) annotator.applyAddStrokes(to, targetStrokes);
+    if (targetImages.length) annotator.applyAddImages(to, targetImages);
+  }
+
+  undo(annotator) {
+    const from = this.fromPageIndex;
+    const to = this.toPageIndex;
+    const strokes = this.strokeEntries;
+    const images = this.imageEntries;
+    if (strokes.length) {
+      annotator.applyRemoveStrokes(
+        to,
+        strokes.map((entry) => entry.stroke.id)
+      );
+    }
+    if (images.length) {
+      annotator.applyRemoveImages(
+        to,
+        images.map((entry) => entry.image.id)
+      );
+    }
+    for (const entry of strokes) {
+      entry.stroke.pageIndex = from;
+      entry.stroke.zIndex = entry.zIndex;
+    }
+    for (const entry of images) {
+      entry.image.pageIndex = from;
+      entry.image.zIndex = entry.zIndex;
+    }
+    if (strokes.length) annotator.applyRestoreStrokes(from, strokes);
+    if (images.length) annotator.applyRestoreImages(from, images);
+  }
+}
+
 /** 把多个命令视为一步撤销/重做（混合选择移动/删除等场景）。 */
 export class CompositeCommand {
   constructor({ pageIndex = null, commands = [] } = {}) {
@@ -252,6 +357,8 @@ export class CommandManager {
   remapPageIndexes(mapper) {
     for (const command of [...this.#undoStack, ...this.#redoStack]) {
       if (Number.isInteger(command.pageIndex)) command.pageIndex = mapper(command.pageIndex);
+      if (Number.isInteger(command.fromPageIndex)) command.fromPageIndex = mapper(command.fromPageIndex);
+      if (Number.isInteger(command.toPageIndex)) command.toPageIndex = mapper(command.toPageIndex);
     }
   }
 
@@ -259,9 +366,21 @@ export class CommandManager {
   removePage(pageIndex) {
     const filter = (stack) =>
       stack.filter((command) => {
+        if (
+          command.fromPageIndex === pageIndex ||
+          command.toPageIndex === pageIndex
+        ) {
+          return false;
+        }
         if (!Number.isInteger(command.pageIndex)) return true;
         if (command.pageIndex === pageIndex) return false;
         if (command.pageIndex > pageIndex) command.pageIndex -= 1;
+        if (Number.isInteger(command.fromPageIndex) && command.fromPageIndex > pageIndex) {
+          command.fromPageIndex -= 1;
+        }
+        if (Number.isInteger(command.toPageIndex) && command.toPageIndex > pageIndex) {
+          command.toPageIndex -= 1;
+        }
         return true;
       });
     this.#undoStack = filter(this.#undoStack);

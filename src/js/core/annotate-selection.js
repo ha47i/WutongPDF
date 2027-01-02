@@ -21,6 +21,7 @@ import {
   AddStrokesCommand,
   CompositeCommand,
   EraseStrokesCommand,
+  MoveAnnotationsCommand,
   ModifyImagesCommand,
   ModifyStrokesCommand,
   RemoveImagesCommand,
@@ -60,7 +61,7 @@ const MAX_OVERLAY_PIXELS = 8_000_000;
 // 选区很大时，开始拖动只把旧笔画标脏交给切片队列，避免 pointerdown 时一次性同步重画很多分块。
 const IMMEDIATE_HIDE_LIMIT = 200;
 
-const SNAPSHOT_FIELDS = ['color', 'width', 'opacity', 'style', 'mode', 'isArrow'];
+const SNAPSHOT_FIELDS = ['color', 'width', 'opacity', 'style', 'mode', 'isArrow', 'zIndex'];
 
 /** 供命令、预览与历史栈共用的可修改字段快照 */
 export function captureStrokeSnapshot(stroke, keys = null) {
@@ -177,8 +178,12 @@ const MENU_ITEMS = [
   { action: 'color', label: '颜色', title: '分别调整选中笔迹与荧光笔的颜色' },
   { action: 'width', label: '粗细', title: '分别调整选中笔迹与荧光笔的粗细' },
   { action: 'opacity', label: '透明度', title: '调整选中荧光笔或图片的透明度' },
-  { action: 'image-up', label: '上移', title: '将选中图片上移一层' },
-  { action: 'image-down', label: '下移', title: '将选中图片下移一层' },
+  { action: 'layer-up', label: '上移', title: '将选中批注上移一层（跨笔迹/图片统一层级）' },
+  { action: 'layer-down', label: '下移', title: '将选中批注下移一层（跨笔迹/图片统一层级）' },
+  { action: 'move-prev', label: '移到上页', title: '把选中批注移动到上一页（保持位置）' },
+  { action: 'move-next', label: '移到下页', title: '把选中批注移动到下一页（保持位置）' },
+  { action: 'move-page', label: '指定页', title: '把选中批注移动到指定页（保持位置）' },
+  { action: 'replace-image', label: '替换图片', title: '选择本地图片替换选中图片的图片内容' },
   { action: 'alt-text', label: '替换文字', title: '编辑选中图片的 Alt Text / 替换文字' },
   { action: 'mirror-horizontal', label: '水平镜像', title: '以选区中心水平镜像' },
   { action: 'mirror-vertical', label: '垂直镜像', title: '以选区中心垂直镜像' },
@@ -264,6 +269,12 @@ export class AnnotateSelection {
 
   #hasSelection() {
     return this.#selected.size > 0 || this.#selectedImages.size > 0;
+  }
+
+  #selectScope() {
+    return (
+      this.#annotator.getScope?.('select') ?? { pen: true, highlighter: true, image: false }
+    );
   }
 
   getSelectionState() {
@@ -630,14 +641,18 @@ export class AnnotateSelection {
       if (top) selectedImages.add(top);
     } else {
       const candidates = layer.strokesInCssRect(region.bbox);
+      const scope = this.#selectScope();
       if (candidates.size) {
         for (const stroke of layer.strokes) {
           if (!candidates.has(stroke)) continue;
+          if (stroke.tool === 'highlighter' ? !scope.highlighter : !scope.pen) continue;
           if (this.#strokeHitsSelection(layer, stroke, region)) selected.add(stroke);
         }
       }
-      for (const image of layer.images || []) {
-        if (imageAnnotationHitsRegion(image, layer, region)) selectedImages.add(image);
+      if (scope.image) {
+        for (const image of layer.images || []) {
+          if (imageAnnotationHitsRegion(image, layer, region)) selectedImages.add(image);
+        }
       }
     }
     if (!selected.size && !selectedImages.size) {
@@ -1317,8 +1332,27 @@ export class AnnotateSelection {
     this.#hideMenu();
     this.#closeStylePopover({ commit: true });
     if (this.#gesture) this.cancelGesture();
-    if (action === 'image-up' || action === 'image-down') {
-      this.#changeImageLayer(action === 'image-up' ? 1 : -1);
+    if (action === 'layer-up' || action === 'layer-down') {
+      this.#changeLayer(action === 'layer-up' ? 1 : -1);
+      return;
+    }
+    if (action === 'replace-image') {
+      window.dispatchEvent(
+        new CustomEvent('wutong:selection-replace-image', {
+          detail: {
+            pageIndex: this.#pageIndex,
+            ids: [...this.#selectedImages].map((image) => image.id),
+          },
+        })
+      );
+      return;
+    }
+    if (action === 'move-prev' || action === 'move-next') {
+      this.#moveSelectionToPage(this.#pageIndex + (action === 'move-next' ? 1 : -1));
+      return;
+    }
+    if (action === 'move-page') {
+      this.#openMovePagePopover();
       return;
     }
     if (action === 'resize-ratio' || action === 'resize-free' || action === 'rotate') {
@@ -1353,14 +1387,19 @@ export class AnnotateSelection {
     const offsetCss = 16;
     const target = { ...frame, cx: frame.cx + offsetCss, cy: frame.cy + offsetCss };
     const preview = { kind: 'move', dx: offsetCss, dy: offsetCss, sx: 1, sy: 1, target };
+    let nextZ =
+      Math.max(
+        -Infinity,
+        ...this.#annotator.getStrokes(this.#pageIndex).map((stroke) => this.#annotator.strokeZIndex(stroke)),
+        ...this.#annotator.getImages(this.#pageIndex).map((image) => this.#annotator.imageZIndex(image))
+      ) + 1;
+    if (!Number.isFinite(nextZ)) nextZ = 0;
     const clones = strokes.map((stroke) => ({
       ...stroke,
       id: createStrokeId(),
       points: this.#transformPdfPoints(stroke.points, layer, preview, frame),
+      zIndex: nextZ++,
     }));
-    const maxZ = this.#annotator
-      .getImages(this.#pageIndex)
-      .reduce((max, image) => Math.max(max, Number(image.zIndex) || 0), -1);
     const imageClones = images.map((image, index) => {
       const baseFrame = imageAnnotationCssFrame(image, layer);
       const mapped = imageFrameToPdf(
@@ -1375,7 +1414,7 @@ export class AnnotateSelection {
         meta: { ...(image.meta || {}) },
         rect: mapped.rect,
         rotation: mapped.rotation,
-        zIndex: maxZ + 1 + index,
+        zIndex: nextZ++,
       };
     });
     const commands = [];
@@ -1541,50 +1580,179 @@ export class AnnotateSelection {
     this.#refreshVisual();
   }
 
-  /** 调整选中图片的叠放顺序；只重排图片之间，不影响笔迹层。 */
-  #changeImageLayer(direction) {
+  /**
+   * 统一调整选中批注（普通笔迹 / 荧光笔 / 图片）的叠放顺序。
+   * 新内容默认在顶层；这里按统一 zIndex 序列把选中项与相邻未选中项交换一步，
+   * 全部笔迹与图片都走同一个顺序，PDF 导出按该顺序写入 Annots。
+   */
+  #changeLayer(direction) {
+    const strokes = this.#annotator.getStrokes(this.#pageIndex);
     const images = this.#annotator.getImages(this.#pageIndex);
-    if (!images.length || !this.#selectedImages.size) return;
-    const selectedIds = new Set([...this.#selectedImages].map((image) => image.id));
-    const beforeById = new Map(
-      images.map((image) => [image.id, captureImageSnapshot(image, ['zIndex'])])
+    if (!strokes.length && !images.length) return;
+    const ordered = [
+      ...strokes.map((stroke, index) => ({
+        kind: 'stroke',
+        value: stroke,
+        index,
+        typeOrder: 0,
+        zIndex: this.#annotator.strokeZIndex(stroke),
+        selected: this.#selected.has(stroke),
+      })),
+      ...images.map((image, index) => ({
+        kind: 'image',
+        value: image,
+        index,
+        typeOrder: 1,
+        zIndex: this.#annotator.imageZIndex(image),
+        selected: this.#selectedImages.has(image),
+      })),
+    ].sort(
+      (a, b) =>
+        a.zIndex - b.zIndex || a.typeOrder - b.typeOrder || a.index - b.index
     );
+    if (!ordered.some((item) => item.selected)) return;
     // 以当前实际叠放顺序为基准，让选中项整体与相邻的未选中项交换一步。
     // 直接改 zIndex 数值在“1 与 0 相差 1”时无法越过同值项，这里用稳定顺序交换更可靠。
-    const order = images
-      .map((image, index) => ({ image, index }))
-      .sort((a, b) => (Number(a.image.zIndex) || 0) - (Number(b.image.zIndex) || 0) || a.index - b.index)
-      .map((item) => item.image);
     if (direction > 0) {
-      for (let i = order.length - 2; i >= 0; i -= 1) {
-        if (selectedIds.has(order[i].id) && !selectedIds.has(order[i + 1].id)) {
-          [order[i], order[i + 1]] = [order[i + 1], order[i]];
+      for (let i = ordered.length - 2; i >= 0; i -= 1) {
+        if (ordered[i].selected && !ordered[i + 1].selected) {
+          [ordered[i], ordered[i + 1]] = [ordered[i + 1], ordered[i]];
         }
       }
     } else {
-      for (let i = 1; i < order.length; i += 1) {
-        if (selectedIds.has(order[i].id) && !selectedIds.has(order[i - 1].id)) {
-          [order[i], order[i - 1]] = [order[i - 1], order[i]];
+      for (let i = 1; i < ordered.length; i += 1) {
+        if (ordered[i].selected && !ordered[i - 1].selected) {
+          [ordered[i], ordered[i - 1]] = [ordered[i - 1], ordered[i]];
         }
       }
     }
-    const changes = [];
-    order.forEach((image, rank) => {
-      const before = beforeById.get(image.id);
-      const after = { ...before, zIndex: rank };
-      if (!sameImageSnapshot(before, after)) changes.push({ image, before, after });
+    const strokeChanges = [];
+    const imageChanges = [];
+    ordered.forEach((item, rank) => {
+      if (item.zIndex === rank) return;
+      if (item.kind === 'stroke') {
+        strokeChanges.push({
+          stroke: item.value,
+          before: { zIndex: item.zIndex },
+          after: { zIndex: rank },
+        });
+      } else {
+        imageChanges.push({
+          image: item.value,
+          before: { zIndex: item.zIndex },
+          after: { zIndex: rank },
+        });
+      }
     });
-    if (!changes.length) return;
+    const commands = [];
+    if (strokeChanges.length) {
+      commands.push(new ModifyStrokesCommand({ pageIndex: this.#pageIndex, changes: strokeChanges }));
+    }
+    if (imageChanges.length) {
+      commands.push(new ModifyImagesCommand({ pageIndex: this.#pageIndex, changes: imageChanges }));
+    }
+    if (!commands.length) return;
     this.#internal = true;
     try {
       this.#annotator.history.execute(
-        new ModifyImagesCommand({ pageIndex: this.#pageIndex, changes })
+        commands.length === 1 ? commands[0] : new CompositeCommand({ pageIndex: this.#pageIndex, commands })
       );
     } finally {
       this.#internal = false;
     }
     this.#sortSelectedByPageOrder();
     this.#refreshVisual();
+  }
+
+  /**
+   * 把选中的全部批注（笔迹/荧光笔/图片）移动到目标页。
+   * 保持原来的 PDF 坐标与选中项之间的相对叠放顺序，在目标页统一落到最上层。
+   */
+  #moveSelectionToPage(targetPageIndex) {
+    const pageCount = this.#annotator.engine?.pageCount || 0;
+    const fromPageIndex = this.#pageIndex;
+    if (!this.#hasSelection() || !Number.isInteger(targetPageIndex)) return;
+    if (
+      targetPageIndex < 0 ||
+      targetPageIndex >= pageCount ||
+      targetPageIndex === fromPageIndex
+    ) {
+      return;
+    }
+    if (this.#stylePreview) this.#cancelStylePreview();
+    this.#closeStylePopover();
+    if (this.#gesture) this.cancelGesture();
+
+    const strokeList = this.#annotator.getStrokes(fromPageIndex) || [];
+    const imageList = this.#annotator.getImages(fromPageIndex) || [];
+    const strokeEntries = [];
+    for (const stroke of this.#selected) {
+      const index = strokeList.indexOf(stroke);
+      if (index < 0) continue;
+      strokeEntries.push({
+        stroke,
+        index,
+        zIndex: this.#annotator.strokeZIndex(stroke),
+      });
+    }
+    const imageEntries = [];
+    for (const image of this.#selectedImages) {
+      const index = imageList.indexOf(image);
+      if (index < 0) continue;
+      imageEntries.push({
+        image,
+        index,
+        zIndex: this.#annotator.imageZIndex(image),
+      });
+    }
+    if (!strokeEntries.length && !imageEntries.length) return;
+
+    const command = new MoveAnnotationsCommand({
+      fromPageIndex,
+      toPageIndex: targetPageIndex,
+      strokeEntries,
+      imageEntries,
+    });
+    this.#internal = true;
+    try {
+      this.#annotator.history.execute(command);
+    } finally {
+      this.#internal = false;
+    }
+    // 选区跟随内容：后续拖动/菜单继续作用在目标页；页面尚未挂载时等待视图就绪。
+    this.#pageIndex = targetPageIndex;
+    this.#frame = null;
+    this.#layer = this.#annotator.getLayerForPage(targetPageIndex);
+    this.#transformMode = null;
+    this.#hideMenu();
+    this.#refreshVisual();
+    this.#syncInteractionBusy();
+    window.dispatchEvent(
+      new CustomEvent('wutong:goto-page', {
+        detail: {
+          pageIndex: targetPageIndex,
+          source: 'selection-move',
+          count: strokeEntries.length + imageEntries.length,
+        },
+      })
+    );
+    this.#scheduleMovePageRefresh(targetPageIndex);
+  }
+
+  #scheduleMovePageRefresh(targetPageIndex) {
+    if (typeof requestAnimationFrame !== 'function') return;
+    let frames = 0;
+    const tick = () => {
+      if (this.#destroyed) return;
+      if (this.#pageIndex !== targetPageIndex || !this.#hasSelection()) return;
+      const layer = this.#annotator.getLayerForPage(targetPageIndex);
+      if (layer?.ready) {
+        this.#refreshVisual();
+        return;
+      }
+      if (frames++ < 180) requestAnimationFrame(tick);
+    };
+    requestAnimationFrame(tick);
   }
 
   /** 供上传/调试接口从外部直接选中图片（例如上传完成后自动选中）。 */
@@ -1665,6 +1833,7 @@ export class AnnotateSelection {
     }
     const layer = this.#resolveLayer();
     if (!layer) {
+      this.#root?.classList.add('is-empty');
       this.#hideMenu();
       return;
     }
@@ -1834,6 +2003,18 @@ export class AnnotateSelection {
     if (!layer?.viewport || !canvas || !ctx) return;
     const frame = this.#getSelectionFrame();
     if (!frame) return;
+    const totalSelected = this.#selected.size + this.#selectedImages.size;
+    // 只选中一张图片时，选框边框本身就是蓝色描边；覆盖层 canvas 无事可做。
+    // 隐藏它可避免为大图白建/合成一张整幅透明画布（插入大图后操作发卡的重要来源）。
+    if (this.#selected.size === 0 && totalSelected <= 1) {
+      canvas.style.display = 'none';
+      if (canvas.width !== 1 || canvas.height !== 1) {
+        canvas.width = 1;
+        canvas.height = 1;
+      }
+      return;
+    }
+    canvas.style.display = '';
     const deviceDpr = window.devicePixelRatio || 1;
     const budgetDpr = Math.sqrt(MAX_OVERLAY_PIXELS / Math.max(1, frame.width * frame.height));
     const dpr = clamp(Math.min(deviceDpr, 2.5, budgetDpr), 0.25, 2.5);
@@ -1883,9 +2064,37 @@ export class AnnotateSelection {
         ctx.globalAlpha = clamp(Number(stroke.opacity ?? 1), 0.05, 1);
         drawInkStroke(ctx, stroke, { toCss, zoom, plain: true });
         ctx.restore();
-        }
       }
     }
+    // 多选/混合选择时，普通笔迹有蓝色描边环，图片也必须逐个描蓝边；
+    // 否则混合选择里只有整组的选框边框，图片看起来像“没被选中”。
+    if (totalSelected > 1) {
+      ctx.save();
+      ctx.globalCompositeOperation = 'source-over';
+      ctx.globalAlpha = 1;
+      ctx.lineJoin = 'round';
+      for (const image of this.#selectedImages) {
+        const imageFrame = this.#currentImageFrame(image, layer);
+        const corners = imageFrameCorners(imageFrame);
+        const trace = () => {
+          ctx.beginPath();
+          ctx.moveTo(corners[0].x, corners[0].y);
+          for (let i = 1; i < corners.length; i += 1) ctx.lineTo(corners[i].x, corners[i].y);
+          ctx.closePath();
+        };
+        // 先画一圈白底描边，深色图片上也能看清蓝边
+        trace();
+        ctx.strokeStyle = 'rgba(255, 255, 255, 0.92)';
+        ctx.lineWidth = 4;
+        ctx.stroke();
+        trace();
+        ctx.strokeStyle = '#3b82f6';
+        ctx.lineWidth = 2;
+        ctx.stroke();
+      }
+      ctx.restore();
+    }
+  }
 
   #updateMenuState() {
     if (!this.#menu) return;
@@ -1911,9 +2120,15 @@ export class AnnotateSelection {
         button.disabled = penCount + highlighterCount === 0;
       }
       if (action === 'opacity') button.disabled = highlighterCount === 0 && imageCount === 0;
-      if (action === 'alt-text' || action === 'image-up' || action === 'image-down') {
+      if (action === 'alt-text' || action === 'replace-image') {
         button.disabled = imageCount === 0;
       }
+      const pageCount = this.#annotator.engine?.pageCount || 0;
+      if (action === 'move-prev') button.disabled = this.#pageIndex <= 0;
+      if (action === 'move-next') {
+        button.disabled = pageCount > 0 && this.#pageIndex >= pageCount - 1;
+      }
+      if (action === 'move-page') button.disabled = pageCount <= 1;
     }
     this.#syncStylePopoverAvailability();
   }
@@ -2106,7 +2321,13 @@ export class AnnotateSelection {
     const popover = this.#popover;
     if (!popover) return;
     const prop = this.#popoverTarget;
-    const labels = { color: '更改颜色', width: '更改粗细', opacity: '更改透明度', alt: '替换文字' };
+    const labels = {
+      color: '更改颜色',
+      width: '更改粗细',
+      opacity: '更改透明度',
+      alt: '替换文字',
+      'move-page': '移动到指定页',
+    };
     const group = prop === 'alt' ? 'image' : this.#popoverGroup;
     this.#popoverGroup = group;
     popover.dataset.target = prop;
@@ -2127,6 +2348,64 @@ export class AnnotateSelection {
 
     const body = document.createElement('div');
     body.className = 'p-body show';
+    if (prop === 'move-page') {
+      const pageCount = this.#annotator.engine?.pageCount || 0;
+      const currentPage = this.#pageIndex + 1;
+      const defaultPage = currentPage < pageCount ? currentPage + 1 : Math.max(1, currentPage - 1);
+      const row = document.createElement('label');
+      row.className = 'row';
+      const label = document.createElement('span');
+      label.className = 'lbl';
+      label.textContent = '页码';
+      const input = document.createElement('input');
+      input.type = 'number';
+      input.min = '1';
+      input.max = String(Math.max(1, pageCount));
+      input.step = '1';
+      input.value = String(defaultPage);
+      input.className = 'selection-move-page-input';
+      input.style.flex = '1';
+      input.style.minWidth = '0';
+      input.setAttribute('aria-label', '目标页码');
+      row.append(label, input);
+      const hint = document.createElement('p');
+      hint.className = 'hint';
+      hint.textContent = `移动到第 1–${pageCount} 页中的指定页（当前第 ${currentPage} 页），内容位置保持不变。`;
+      const actions = document.createElement('div');
+      actions.className = 'row';
+      actions.style.justifyContent = 'flex-end';
+      actions.style.margin = '8px 0 0';
+      const apply = document.createElement('button');
+      apply.type = 'button';
+      apply.className = 'btn-primary selection-move-page-apply';
+      apply.textContent = '应用';
+      const submit = () => {
+        const value = Number.parseInt(input.value, 10);
+        if (!Number.isInteger(value) || value < 1 || value > pageCount) {
+          hint.textContent = `请输入 1–${pageCount} 之间的页码`;
+          input.focus();
+          return;
+        }
+        if (value === currentPage) {
+          hint.textContent = '批注已在当前页，请选择其他页';
+          input.focus();
+          return;
+        }
+        this.#closeStylePopover();
+        this.#moveSelectionToPage(value - 1);
+      };
+      apply.addEventListener('click', submit);
+      input.addEventListener('keydown', (event) => {
+        if (event.key === 'Enter') {
+          event.preventDefault();
+          submit();
+        }
+      });
+      actions.appendChild(apply);
+      body.append(row, hint, actions);
+      popover.replaceChildren(head, body);
+      return;
+    }
     if (prop === 'alt') {
       const targets = this.#getGroupTargets('image');
       const row = document.createElement('label');
@@ -2157,13 +2436,26 @@ export class AnnotateSelection {
       const hint = document.createElement('p');
       hint.className = 'hint';
       hint.textContent = '用于无障碍与导出元数据，最多 2000 字；Ctrl/⌘ + Enter 应用。';
+      const actions = document.createElement('div');
+      actions.className = 'row';
+      actions.style.justifyContent = 'flex-end';
+      actions.style.margin = '8px 0 0';
+      const apply = document.createElement('button');
+      apply.type = 'button';
+      apply.className = 'btn-primary selection-alt-apply';
+      apply.textContent = '应用';
+      apply.addEventListener('click', () => {
+        this.#handleStyleInput('image', 'altText', area.value, true);
+        this.#syncStylePopoverValues();
+      });
       area.addEventListener('keydown', (event) => {
         if (event.key === 'Enter' && (event.ctrlKey || event.metaKey)) {
           event.preventDefault();
-          area.blur();
+          apply.click();
         }
       });
-      wrap.append(area, hint);
+      actions.appendChild(apply);
+      wrap.append(area, hint, actions);
       row.append(label, wrap);
       body.appendChild(row);
       popover.replaceChildren(head, body);
@@ -2372,6 +2664,18 @@ export class AnnotateSelection {
     this.#layoutStylePanel();
   }
 
+  /** “指定页”移动面板：复用样式面板的位置/外观，校验页码后执行跨页移动。 */
+  #openMovePagePopover() {
+    if (this.#stylePreview) this.#commitStylePreview();
+    const popover = this.#popover;
+    if (!popover) return;
+    this.#popoverTarget = 'move-page';
+    this.#hideMenu();
+    popover.classList.add('open');
+    this.#renderStylePopoverContent();
+    this.#layoutStylePanel();
+  }
+
   #closeStylePopover({ commit = false } = {}) {
     const popover = this.#popover;
     if (!popover || !popover.classList.contains('open')) {
@@ -2493,6 +2797,18 @@ export class AnnotateSelection {
     }
   }
 
+  /** 当前渲染（或手势预览）中的图片定向框，供选框与蓝色描边使用 */
+  #currentImageFrame(image, layer) {
+    const gesture = this.#gesture;
+    if (gesture?.kind === 'transform' && gesture.images?.includes(image)) {
+      const base = gesture.imageFrames?.get(image.id);
+      if (base && gesture.preview) {
+        return mapImageFrameThroughSelection(base, gesture.originalFrame, gesture.preview);
+      }
+    }
+    return imageAnnotationCssFrame(image, layer);
+  }
+
   /* ---------------- 全局事件 ---------------- */
 
   #bindGlobalEvents() {
@@ -2568,10 +2884,18 @@ export class AnnotateSelection {
     if (!layer?.ready) return;
     const list = layer.strokes;
     const images = layer.images || [];
-    if (!list.length && !images.length) return;
+    const scope = this.#selectScope();
+    const selectedStrokes = list.filter((stroke) =>
+      stroke.tool === 'highlighter' ? scope.highlighter : scope.pen
+    );
+    const selectedImages = scope.image ? images : [];
+    if (!selectedStrokes.length && !selectedImages.length) {
+      this.#clearSelectionOnly();
+      return;
+    }
     this.#closeStylePopover({ commit: true });
-    this.#selected = new Set(list);
-    this.#selectedImages = new Set(images);
+    this.#selected = new Set(selectedStrokes);
+    this.#selectedImages = new Set(selectedImages);
     this.#frame = null;
     this.#pageIndex = pageIndex;
     this.#layer = layer;

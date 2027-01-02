@@ -6,8 +6,10 @@
 
 import { getLanguageOptions, getLocale, setLanguage } from '../core/i18n.js';
 import {
-  createImageAnnotationFromFile,
+  createPlaceholderImageAnnotation,
   isSupportedImageFile,
+  preloadPlaceholderImage,
+  readImageFile,
 } from '../core/image-source-adapter.js';
 
 const $ = (selector, root = document) => root.querySelector(selector);
@@ -76,7 +78,6 @@ export function initUiBindings(app) {
     moreBtn: $('#moreBtn'),
     moreItems: $$('#moreMenu .more-item'),
     bottomActs: $$('.bottom > .dock.side .act'),
-    btnInsertImage: $('#btnInsertImage'),
     imageInput: $('#imageInput'),
   };
 
@@ -1587,7 +1588,7 @@ export function initUiBindings(app) {
         state.lastTool = activeTool;
         if (ui.panel?.classList.contains('open')) closeToolPanel();
       }
-      const toolIndex = { select: 0, hand: 1, pen: 2, highlighter: 3, eraser: 4 }[activeTool] ?? 2;
+      const toolIndex = { select: 0, hand: 1, pen: 2, highlighter: 3, eraser: 4, image: 5 }[activeTool] ?? 2;
       ui.dockItems.forEach((item, index) => {
         item.classList.toggle('selected', index === toolIndex);
         item.classList.remove('active');
@@ -2126,8 +2127,8 @@ export function initUiBindings(app) {
   });
 
   /* ---------------- 底部批注工具栏 ---------------- */
-  const PANEL_TITLES = ['选择设置', '多指操作', '笔设置', '荧光笔设置', '擦除设置'];
-  const TOOL_BY_INDEX = ['select', 'hand', 'pen', 'highlighter', 'eraser'];
+  const PANEL_TITLES = ['选择设置', '多指操作', '笔设置', '荧光笔设置', '擦除设置', '图片设置'];
+  const TOOL_BY_INDEX = ['select', 'hand', 'pen', 'highlighter', 'eraser', 'image'];
 
   function toolState() {
     return app.annotator.getToolState();
@@ -2216,13 +2217,22 @@ export function initUiBindings(app) {
   function openToolPanel(index) {
     state.resetClearConfirm?.();
     hideToolColorHint();
+    const tool = TOOL_BY_INDEX[index];
+    // 图片是“点击画布落点创建”的主工具栏模式，没有二级设置面板。
+    if (tool === 'image') {
+      closeToolPanel();
+      if (ui.dockItems[index]) {
+        ui.dockItems.forEach((item, i) => item.classList.toggle('selected', i === index));
+        setDockIndicator(index, true);
+      }
+      return;
+    }
     if (state.panelTool === index && ui.panel?.classList.contains('open')) {
       ui.panel.classList.remove('open');
       ui.dockItems.forEach((item) => item.classList.remove('expanded'));
       return;
     }
     state.panelTool = index;
-    const tool = TOOL_BY_INDEX[index];
     state.lastTool = tool;
     app.annotator.setTool(tool);
     closePanels();
@@ -2630,61 +2640,88 @@ export function initUiBindings(app) {
     });
   });
 
-  /* ---------------- 图片批注：选择/上传本地图片 ---------------- */
-  async function insertImageFiles(fileList) {
-    const files = [...(fileList || [])];
-    if (!files.length) return;
-    if (!app.mode?.isAnnotating) {
-      showToast('请先进入批注模式');
-      return;
-    }
-    const pageNumber = app.viewer.currentPage || 1;
-    const pageIndex = Math.max(0, pageNumber - 1);
-    // 图片 rect 存 PDF user space：初始尺寸/居中必须用未叠加 /Rotate 的原始页面尺寸。
+  /* ---------------- 图片批注：主工具栏落点创建 + 菜单替换图片 ---------------- */
+  // 图片工具选中后单击画布：使用内置占位图，以落点为中心创建，随后切到选择工具便于调整。
+  async function addPlaceholderAt(detail) {
+    if (!app.mode?.isAnnotating) return;
+    const pageIndex = Number.isInteger(detail?.pageIndex)
+      ? detail.pageIndex
+      : Math.max(0, (app.viewer.currentPage || 1) - 1);
+    const pageNumber = pageIndex + 1;
+    // rect 使用 PDF user space：必须取未叠加 /Rotate 的原始页面尺寸
     const size = app.engine.getRawPageSize?.(pageNumber) || app.engine.getPageSize(pageNumber, 0);
-    const added = [];
-    const failures = [];
-    for (const file of files) {
-      if (!isSupportedImageFile(file)) {
-        failures.push(`${file?.name || '未命名文件'}：不支持的图片格式`);
-        continue;
-      }
-      try {
-        const annotation = await createImageAnnotationFromFile(file, {
-          pageIndex,
-          pageWidth: size.width,
-          pageHeight: size.height,
-        });
-        added.push(app.annotator.addImageAnnotation(annotation));
-      } catch (error) {
-        console.error('[image] 添加图片批注失败', error);
-        failures.push(`${file?.name || '图片'}：${error?.message || error}`);
-      }
-    }
-    if (added.length) {
+    try {
+      const annotation = await createPlaceholderImageAnnotation({
+        pageIndex,
+        pageWidth: size.width,
+        pageHeight: size.height,
+        centerX: Number(detail?.pdfX),
+        centerY: Number(detail?.pdfY),
+      });
+      app.annotator.addImageAnnotation(annotation);
       if (app.annotator.activeTool !== 'select') app.annotator.setTool('select');
-      app.annotator.selectImage(added[added.length - 1].id);
-      showToast(`已添加 ${added.length} 张图片批注（可拖动、缩放、旋转）`, 2600);
-    }
-    if (failures.length) {
-      showToast(
-        `图片添加失败：${failures[0]}${failures.length > 1 ? ` 等 ${failures.length} 个` : ''}`,
-        3600
-      );
+      app.annotator.selectImage(annotation.id);
+      showToast('已添加图片批注，可在菜单中“替换图片”', 2600);
+    } catch (error) {
+      console.error('[image] 创建占位图片批注失败', error);
+      showToast(`添加图片失败：${error?.message || error}`, 3600);
     }
   }
+  window.addEventListener('wutong:image-place', (event) => {
+    void addPlaceholderAt(event.detail || {});
+  });
 
-  safeOn(ui.btnInsertImage, 'click', () => {
+  // “替换图片”菜单：把选择的本地图片替换到当前选中的图片批注上（保留位置/层级等）
+  let pendingReplaceIds = [];
+  window.addEventListener('wutong:selection-replace-image', (event) => {
+    const ids = Array.isArray(event.detail?.ids)
+      ? event.detail.ids.filter((id) => typeof id === 'string' && id)
+      : [];
+    if (!ids.length) return;
     if (!app.mode?.isAnnotating) {
       showToast('请先进入批注模式');
       return;
     }
+    pendingReplaceIds = ids;
     ui.imageInput?.click();
   });
-  safeOn(ui.imageInput, 'change', () => {
+  safeOn(ui.imageInput, 'change', async () => {
     const files = [...(ui.imageInput.files || [])];
     ui.imageInput.value = '';
-    void insertImageFiles(files);
+    const ids = pendingReplaceIds;
+    pendingReplaceIds = [];
+    if (!files.length || !ids.length) return;
+    const file = files[0];
+    if (!isSupportedImageFile(file)) {
+      showToast('不支持的图片格式，请选择 PNG、JPEG、WebP、GIF 或 BMP', 3600);
+      return;
+    }
+    try {
+      const prepared = await readImageFile(file, { fileName: file.name || '' });
+      let replaced = 0;
+      for (const id of ids) {
+        if (app.annotator.replaceImageSource(id, prepared)) replaced += 1;
+      }
+      if (replaced > 0) showToast(`已替换 ${replaced} 张图片`, 2400);
+      else showToast('选中的图片已不存在', 3000);
+    } catch (error) {
+      console.error('[image] 替换图片失败', error);
+      showToast(`替换图片失败：${error?.message || error}`, 3600);
+    }
+  });
+  // 预热默认占位图，首次点击“图片”工具落点时无需等待加载
+  void preloadPlaceholderImage();
+
+  // 选择模式跨页移动后请求视图跳转（选区由 AnnotateSelection 跟随）
+  window.addEventListener('wutong:goto-page', (event) => {
+    const detail = event.detail || {};
+    const pageIndex = Number(detail.pageIndex);
+    if (!Number.isInteger(pageIndex) || pageIndex < 0) return;
+    const targetPage = pageIndex + 1;
+    app.viewer?.goToPage?.(targetPage);
+    if (detail.source === 'selection-move' && detail.count) {
+      showToast(`已移动 ${detail.count} 个批注到第 ${targetPage} 页`, 2400);
+    }
   });
 
   /* ---------------- 设置面板控制 ---------------- */
@@ -2891,6 +2928,19 @@ export function initUiBindings(app) {
         else showToast('本页没有可清除的笔记');
       });
     }
+
+    // 选择 / 擦除作用域：复用现有 switch 样式与行为
+    $$('.switch[data-scope-tool][data-scope]').forEach((toggle) => {
+      safeOn(toggle, 'click', () => {
+        const tool = toggle.dataset.scopeTool;
+        const key = toggle.dataset.scope;
+        if ((tool !== 'select' && tool !== 'eraser') || !key) return;
+        const scope = app.annotator.getScope(tool);
+        scope[key] = !scope[key];
+        app.annotator.updateToolSetting(tool, 'scope', scope);
+        syncPanelValues();
+      });
+    });
   }
 
   function syncPanelValues() {
@@ -2929,6 +2979,14 @@ export function initUiBindings(app) {
       toolValues.select?.mode !== 'lasso',
       toolValues.select?.mode === 'lasso',
     ]);
+    for (const toggle of $$('.switch[data-scope-tool][data-scope]')) {
+      const tool = toggle.dataset.scopeTool;
+      const key = toggle.dataset.scope;
+      const scope = app.annotator.getScope(tool);
+      const on = !!scope[key];
+      toggle.classList.toggle('on', on);
+      toggle.setAttribute('aria-pressed', on ? 'true' : 'false');
+    }
 
     // 区间来自 config / annotator limits
     const limits = app.annotator.getLimits();

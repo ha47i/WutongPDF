@@ -69,13 +69,17 @@ import {
 } from './annotate-selection.js';
 import {
   IMAGE_ID_PREFIX,
+  IMAGE_CONTENT_FIELDS,
+  IMAGE_SNAPSHOT_FIELDS,
   IMAGE_SOURCE_TYPES,
   applyAltTextHook,
   applyImageSnapshot,
+  captureImageSnapshot,
   createImageAnnotation,
   deserializeAnnotations,
   imageAnnotationCssFrame,
-  imageDataToDataUrl,
+  imageFrameHitsCircle,
+  base64ToBytes,
   normalizeDegrees,
   serializeAnnotations,
 } from './image-annotation.js';
@@ -181,6 +185,7 @@ class AnnotationPage {
   #imageLayer = null;
   #imageEls = new Map();
   #imageTops = new Map();
+  #imageZs = null;
   #activeCanvas = null;
   #activeCtx = null;
   #handlers;
@@ -362,13 +367,25 @@ class AnnotationPage {
    */
   syncImages() {
     if (!this.#imageLayer) return;
+    this.#imageZs = null;
     const images = this.#annotator.getImages(this.#pageIndex);
     const alive = new Set(images.map((image) => image.id));
     for (const [id, el] of [...this.#imageEls]) {
       if (alive.has(id)) continue;
+      this.#revokeImageElement(el);
       el.remove();
       this.#imageEls.delete(id);
     }
+    const rankById = new Map(
+      images
+        .map((image, index) => ({
+          image,
+          index,
+          z: this.#annotator.imageZIndex(image),
+        }))
+        .sort((a, b) => a.z - b.z || a.index - b.index)
+        .map((item, rank) => [item.image.id, rank])
+    );
     for (const image of images) {
       let el = this.#imageEls.get(image.id);
       if (!el) {
@@ -387,16 +404,27 @@ class AnnotationPage {
       }
       const base64 = image.imageData?.base64 || '';
       const mimeType = image.imageData?.mimeType || 'image/png';
-      if (el.__imageBase64 !== base64 || el.__imageMimeType !== mimeType) {
+      const sameImageData =
+        el.__imageDataRef === image.imageData ||
+        (el.__imageBase64 === base64 && el.__imageMimeType === mimeType);
+      if (!sameImageData) {
+        // 大图不要长期用多 MB 的 data URL 作为 <img src>：data URL 每次更新/加载都会
+        // 重新解析整段 base64，插入大批图片后批注模式会明显发卡。运行时改用 Blob URL，
+        // 持久化仍保留 base64，导出/再次打开完全不受影响。
+        if (el.__imageObjectUrl) URL.revokeObjectURL(el.__imageObjectUrl);
+        const bytes = base64ToBytes(base64);
+        el.__imageObjectUrl = URL.createObjectURL(new Blob([bytes], { type: mimeType }));
+        el.__imageDataRef = image.imageData;
         el.__imageBase64 = base64;
         el.__imageMimeType = mimeType;
-        el.src = imageDataToDataUrl(image.imageData);
+        el.src = el.__imageObjectUrl;
       }
       const alt = image.altText || '';
       if (el.alt !== alt) el.alt = alt;
       el.title = alt;
       el.style.opacity = String(Number.isFinite(Number(image.opacity)) ? Number(image.opacity) : 1);
-      el.style.zIndex = String(Number.isFinite(Number(image.zIndex)) ? Number(image.zIndex) : 0);
+      // 第 rank 张图片放在第 rank 带笔迹之上、下一带之下。
+      el.style.zIndex = String((rankById.get(image.id) ?? 0) * 2 + 1);
       el.classList.toggle('is-selected', this.#annotator.isImageSelected?.(image.id) === true);
       // 批注页刚创建时 viewport 还在异步获取；此时先挂好 <img>，
       // setView 完成后再排版，避免在无 viewport 时调用坐标换算。
@@ -404,6 +432,17 @@ class AnnotationPage {
         this.#applyImageElementFrame(el, imageAnnotationCssFrame(image, this), image);
       }
     }
+  }
+
+  #revokeImageElement(el) {
+    if (!el) return;
+    if (el.__imageObjectUrl) {
+      URL.revokeObjectURL(el.__imageObjectUrl);
+      el.__imageObjectUrl = null;
+    }
+    el.__imageDataRef = null;
+    el.__imageBase64 = null;
+    el.__imageMimeType = null;
   }
 
   #layoutImages() {
@@ -669,7 +708,7 @@ class AnnotationPage {
     }
     const canvas = this.#createCanvas('annotation-active annotation-active-extra');
     canvas.style.pointerEvents = 'none'; // 附加层只负责显示，事件仍由主层接收
-    canvas.style.zIndex = '5';
+    canvas.style.zIndex = '100000';
     this.#container.appendChild(canvas);
     const ctx = canvas.getContext('2d');
     const entry = {
@@ -697,7 +736,7 @@ class AnnotationPage {
     if (this.#primaryActive) return this.#primaryActive;
     const canvas = this.#createCanvas('annotation-active');
     canvas.style.pointerEvents = 'none'; // 事件由透明指针层接收
-    canvas.style.zIndex = '5';
+    canvas.style.zIndex = '100000';
     this.#container.appendChild(canvas);
     const ctx = canvas.getContext('2d');
     const entry = {
@@ -797,10 +836,32 @@ class AnnotationPage {
     );
   }
 
-﻿  /** 笔画属于哪一层：pen / below / above（荧光笔的叠放是笔画自己的快照属性） */
+  /**
+   * 统一层级渲染：笔迹与图片共用 zIndex。返回“位于本笔迹下方的图片数量”作为 z 带：
+   * 第 k 带画布 z-index = 2k，第 j 张图片 z-index = 2j+1，
+   * 这样图片可以夹在任意笔迹带之间，且与 PDF Annots 的写入顺序严格一致。
+   */
   #groupForStroke(stroke) {
-    if (stroke.tool !== 'highlighter') return 'pen';
-    return stroke.layerOrder === 'above' ? 'above' : 'below';
+    const z = this.#annotator.strokeZIndex(stroke);
+    const values = this.#imageZValues();
+    // 二分查找“严格小于 z 的图片数量”，图片本身按 z/数组顺序稳定排序。
+    let low = 0;
+    let high = values.length;
+    while (low < high) {
+      const mid = (low + high) >> 1;
+      if (values[mid] < z) low = mid + 1;
+      else high = mid;
+    }
+    return low;
+  }
+
+  #imageZValues() {
+    if (this.#imageZs) return this.#imageZs;
+    this.#imageZs = this.#annotator
+      .getImages(this.#pageIndex)
+      .map((image) => this.#annotator.imageZIndex(image))
+      .sort((a, b) => a - b);
+    return this.#imageZs;
   }
 
   /* ---------------- 历史笔迹：固定网格分块 ----------------
@@ -819,21 +880,14 @@ class AnnotationPage {
     return col + ':' + row;
   }
 
-  /** 取（必要时创建）一块的分层画布；group: pen | below | above */
-  #tileLayer(tile, group) {
-    let layer = tile.layers.get(group);
+  /** 取（必要时创建）一块的画布。band：位于本层笔迹下方的图片数量（决定 z-index）。 */
+  #tileLayer(tile, band) {
+    let layer = tile.layers.get(band);
     if (layer) return layer;
-    let canvas;
-    if (group === 'pen') {
-      canvas = this.#createCanvas('annotation-history');
-      canvas.style.zIndex = '2';
-    } else if (group === 'above') {
-      canvas = this.#createCanvas('annotation-highlighter annotation-highlighter-above');
-      canvas.style.zIndex = '3';
-    } else {
-      canvas = this.#createCanvas('annotation-highlighter annotation-highlighter-below');
-      canvas.style.zIndex = '1';
-    }
+    // 所有笔迹（普通笔 + 荧光笔）在每一带内按统一层级顺序画到同一张画布，
+    // 不再为“上方/下方荧光笔”单独造层，也允许图片插在任意带之间。
+    const canvas = this.#createCanvas('annotation-history');
+    canvas.style.zIndex = String(Math.max(0, Number(band) || 0) * 2);
     const rect = tile.rect;
     const dpr = this.#tileDpr;
     const pixelWidth = Math.max(1, Math.round(rect.width * dpr));
@@ -851,7 +905,7 @@ class AnnotationPage {
     const sy = pixelHeight / rect.height;
     ctx.setTransform(sx, 0, 0, sy, -rect.x * sx, -rect.y * sy);
     layer = { canvas, ctx };
-    tile.layers.set(group, layer);
+    tile.layers.set(band, layer);
     return layer;
   }
 
@@ -894,8 +948,8 @@ class AnnotationPage {
 
   /**
    * 为一块建立重画计划：清空现有层，按页面顺序列出相交笔画。
-   * 不同 group（普通笔 / 下置荧光笔 / 上置荧光笔）各自落在独立 z 层上，
-   * 因此可以按页面顺序一次遍历、分别画到对应层，叠放关系与整块重画完全一致。
+   * 统一层级下 group 是“位于本笔迹下方的图片数量”（z 带）：同一带内的笔迹与荧光笔
+   * 按统一 zIndex 顺序画到同一张画布，图片 DOM 的 z=2j+1 负责插在带与带之间。
    */
   #beginTilePaint(tile) {
     const strokes = this.orderedStrokesInCssRect(tile.rect);
@@ -1200,9 +1254,12 @@ class AnnotationPage {
     this.#order.clear();
     this.#historyPathCache.clear();
     const strokes = this.strokes;
-    for (let i = 0; i < strokes.length; i++) {
-      this.#order.set(strokes[i].id, i);
-      this.#indexAdd(strokes[i]);
+    const sorted = strokes
+      .map((stroke, index) => ({ stroke, index, z: this.#annotator.strokeZIndex(stroke) }))
+      .sort((a, b) => a.z - b.z || a.index - b.index);
+    for (let i = 0; i < sorted.length; i++) {
+      this.#order.set(sorted[i].stroke.id, i);
+      this.#indexAdd(sorted[i].stroke);
     }
     this.#orderDirty = false;
   }
@@ -1217,7 +1274,10 @@ class AnnotationPage {
     if (!this.#orderDirty) return;
     const strokes = this.strokes;
     this.#order.clear();
-    for (let i = 0; i < strokes.length; i++) this.#order.set(strokes[i].id, i);
+    const sorted = strokes
+      .map((stroke, index) => ({ stroke, index, z: this.#annotator.strokeZIndex(stroke) }))
+      .sort((a, b) => a.z - b.z || a.index - b.index);
+    for (let i = 0; i < sorted.length; i += 1) this.#order.set(sorted[i].stroke.id, i);
     this.#orderDirty = false;
   }
 
@@ -1453,7 +1513,7 @@ class AnnotationPage {
     if (!host) return;
     const canvas = document.createElement('canvas');
     canvas.className = 'annotation-active-arrow';
-    canvas.style.zIndex = '6';
+    canvas.style.zIndex = '100001';
     canvas.style.pointerEvents = 'none';
     entry.arrowCanvas = canvas;
     entry.arrowCtx = canvas.getContext('2d');
@@ -1959,7 +2019,10 @@ class AnnotationPage {
     this.#handlers = null;
     this.#surface?.remove();
     this.#surface = null;
-    for (const el of this.#imageEls.values()) el.remove();
+    for (const el of this.#imageEls.values()) {
+      this.#revokeImageElement(el);
+      el.remove();
+    }
     this.#imageEls.clear();
     this.#imageLayer?.remove();
     this.#imageLayer = null;
@@ -1993,7 +2056,7 @@ class AnnotationPage {
         : null,
       backing: (() => {
         for (const tile of this.#tiles.values()) {
-          const layer = tile.layers.get('pen');
+          const layer = tile.layers.values().next().value || null;
           if (layer) return [layer.canvas.width, layer.canvas.height, this.#activeCanvas?.width ?? 0];
         }
         return null;
@@ -2034,9 +2097,10 @@ export class Annotator {
     active: 'pen',
     pen: { ...TOOL_DEFAULTS.pen },
     highlighter: { ...TOOL_DEFAULTS.highlighter },
-    eraser: { ...TOOL_DEFAULTS.eraser },
-    select: { ...TOOL_DEFAULTS.select },
+    eraser: { ...TOOL_DEFAULTS.eraser, scope: { ...TOOL_DEFAULTS.eraser.scope } },
+    select: { ...TOOL_DEFAULTS.select, scope: { ...TOOL_DEFAULTS.select.scope } },
     hand: { ...TOOL_DEFAULTS.hand },
+    image: { ...TOOL_DEFAULTS.image },
   };
   #history;
   #selection;
@@ -2161,10 +2225,19 @@ export class Annotator {
       active: this.#tools.active,
       pen: { ...this.#tools.pen },
       highlighter: { ...this.#tools.highlighter },
-      eraser: { ...this.#tools.eraser },
-      select: { ...this.#tools.select },
+      eraser: { ...this.#tools.eraser, scope: { ...this.#tools.eraser.scope } },
+      select: { ...this.#tools.select, scope: { ...this.#tools.select.scope } },
       hand: { ...this.#tools.hand },
+      image: { ...this.#tools.image },
     };
+  }
+
+  /** 选择/擦除作用域快照。图片默认不参与框选与橡皮擦，但选择模式始终可单击图片选中。 */
+  getScope(tool) {
+    const scope = this.#tools[tool]?.scope;
+    return scope
+      ? { pen: scope.pen !== false, highlighter: scope.highlighter !== false, image: !!scope.image }
+      : { pen: true, highlighter: true, image: false };
   }
 
   /** config.json 的颜色预设；选区样式面板与左侧工具面板共用同一份色板 */
@@ -2267,6 +2340,16 @@ export class Annotator {
       case 'multiTouch':
         if (tool === 'hand' && MULTI_TOUCH_MODES.includes(value)) {
           settings.multiTouch = value;
+        }
+        break;
+      case 'scope':
+        if ((tool === 'select' || tool === 'eraser') && value && typeof value === 'object') {
+          settings.scope = {
+            pen: 'pen' in value ? !!value.pen : settings.scope?.pen !== false,
+            highlighter:
+              'highlighter' in value ? !!value.highlighter : settings.scope?.highlighter !== false,
+            image: 'image' in value ? !!value.image : !!settings.scope?.image,
+          };
         }
         break;
       case 'color':
@@ -2478,6 +2561,20 @@ export class Annotator {
     return this.hasStrokes(pageIndex) || this.hasImages(pageIndex);
   }
 
+  /** 统一层级读取（供渲染层的 z 带计算与导出排序使用） */
+  strokeZIndex(stroke) {
+    return this.#strokeZ(stroke);
+  }
+
+  imageZIndex(image) {
+    return this.#imageZ(image);
+  }
+
+  /** 某页所有批注的最大统一层级（跨页移动时用于放到目标页最上方）。 */
+  pageMaxZIndex(pageIndex) {
+    return this.#maxPageZ(pageIndex);
+  }
+
   hasImageSelected(imageId) {
     return this.#selection?.hasImageId?.(imageId) === true;
   }
@@ -2540,6 +2637,7 @@ export class Annotator {
           color: typeof stroke.color === 'string' ? stroke.color : '#111111',
           width: clamp(Number(stroke.width) || 2, 1, 20),
           opacity: clamp(Number(stroke.opacity) || 1, 0.05, 1),
+          zIndex: Number.isFinite(Number(stroke.zIndex)) ? Number(stroke.zIndex) : 0,
           layerOrder: stroke.layerOrder === 'above' ? 'above' : stroke.layerOrder === 'below' ? 'below' : stroke.tool === 'highlighter' ? 'below' : 'pen',
         });
       }
@@ -2683,6 +2781,7 @@ export class Annotator {
           color: stroke.color,
           width: stroke.width,
           opacity: stroke.opacity ?? 1,
+          zIndex: stroke.zIndex ?? 0,
           layerOrder: stroke.layerOrder ?? 'pen',
           points: stroke.points.map((point) => ({ x: point.x, y: point.y })),
         })),
@@ -2711,13 +2810,16 @@ export class Annotator {
   applyAddStroke(pageIndex, stroke, index = null) {
     this.#contentRevision += 1;
     const list = this.#ensureList(pageIndex);
+    const top = this.#strokeZ(stroke) >= this.#maxPageZ(pageIndex);
     const at = index == null ? list.length : clamp(index, 0, list.length);
     const appended = at >= list.length;
     if (appended) list.push(stroke);
     else list.splice(at, 0, stroke);
     const layer = this.#layers.get(pageIndex + 1);
     if (layer) {
-      if (appended) layer.addStrokeRendering(stroke);
+      // 只有真正位于最顶层的新笔迹才能走“追加到分块末尾”的 O(笔迹) 快速路径；
+      // 下置荧光笔等较低层级需要重新按统一 zIndex 排序重画。
+      if (appended && top) layer.addStrokeRendering(stroke);
       else layer.restoreStrokesRendering([stroke], { immediate: true });
     }
     this.#notify();
@@ -2732,12 +2834,7 @@ export class Annotator {
   addImageAnnotation(imageOrPayload, { autoZIndex = true } = {}) {
     const image = createImageAnnotation(imageOrPayload);
     if (autoZIndex) {
-      const list = this.#imagesByPage.get(image.pageIndex) || [];
-      const maxZ = list.reduce(
-        (max, item) => (Number.isFinite(Number(item.zIndex)) ? Math.max(max, Number(item.zIndex)) : max),
-        -1
-      );
-      image.zIndex = maxZ + 1;
+      image.zIndex = this.#allocateZIndex(image.pageIndex, 'image');
     }
     this.#history.execute(new AddImagesCommand({ pageIndex: image.pageIndex, images: [image] }));
     return image;
@@ -2766,7 +2863,12 @@ export class Annotator {
       removed.push({ image: list[index], index });
       list.splice(index, 1);
     }
-    if (removed.length) this.#layers.get(pageIndex + 1)?.syncImages?.();
+    if (removed.length) {
+      const layer = this.#layers.get(pageIndex + 1);
+      layer?.syncImages?.();
+      // 图片是笔迹 z-band 的分界：删掉一张图会让它上方的笔迹落到更低带。
+      layer?.rebuildVisibleTilesNow?.();
+    }
     this.#notify();
     return removed;
   }
@@ -2781,17 +2883,24 @@ export class Annotator {
       entry.image.pageIndex = pageIndex;
       list.splice(at, 0, entry.image);
     }
-    this.#layers.get(pageIndex + 1)?.syncImages?.();
+    const layer = this.#layers.get(pageIndex + 1);
+    layer?.syncImages?.();
+    layer?.rebuildVisibleTilesNow?.();
     this.#notify();
   }
 
   applyImageSnapshots(pageIndex, changes, which = 'after') {
     if (!Array.isArray(changes) || changes.length === 0) return;
+    const zChanged = changes.some(
+      (change) => change.before?.zIndex !== change.after?.zIndex
+    );
     for (const change of changes) {
       const snapshot = which === 'before' ? change.before : change.after;
       applyImageSnapshot(change.image, snapshot);
     }
-    this.#layers.get(pageIndex + 1)?.syncImages?.();
+    const layer = this.#layers.get(pageIndex + 1);
+    layer?.syncImages?.();
+    if (zChanged) layer?.rebuildVisibleTilesNow?.();
     this.#contentRevision += 1;
     this.#notify();
   }
@@ -2804,6 +2913,53 @@ export class Annotator {
     this.#contentRevision += 1;
     this.#history.record(new ModifyImagesCommand({ pageIndex, changes }));
     this.#notify();
+  }
+
+  /**
+   * 替换图片批注的图片源（菜单“替换图片”）：位置/尺寸/旋转/层级/Alt 等保持不变，
+   * 只替换 imageData 与图片元数据；同样进入历史栈，支持撤销/重做。
+   */
+  replaceImageSource(imageId, prepared) {
+    if (!prepared?.imageData || typeof prepared.imageData.base64 !== 'string') return null;
+    let pageIndex = -1;
+    let image = null;
+    for (const [candidatePage, list] of this.#imagesByPage) {
+      const found = list.find((item) => item.id === imageId);
+      if (!found) continue;
+      pageIndex = candidatePage;
+      image = found;
+      break;
+    }
+    if (!image) return null;
+    // 内容字段（imageData/meta）仅在替换图片命令中按引用快照，避免普通拖拽复制大段 base64；
+    // 撤销时依靠引用还原旧图片，不额外复制图片数据。
+    const before = captureImageSnapshot(image, [
+      ...IMAGE_SNAPSHOT_FIELDS,
+      ...IMAGE_CONTENT_FIELDS,
+    ]);
+    const previousMeta = image.meta && typeof image.meta === 'object' ? image.meta : {};
+    const meta = {
+      ...previousMeta,
+      originalFileName: prepared.fileName || previousMeta.originalFileName || 'image',
+      mimeType: prepared.mimeType || prepared.imageData.mimeType,
+      originalMimeType: prepared.originalMimeType || prepared.mimeType || previousMeta.originalMimeType,
+      naturalWidth: prepared.naturalWidth || previousMeta.naturalWidth,
+      naturalHeight: prepared.naturalHeight || previousMeta.naturalHeight,
+    };
+    delete meta.placeholder;
+    const after = {
+      ...before,
+      imageData: { ...prepared.imageData },
+      meta,
+    };
+    applyImageSnapshot(image, after);
+    this.#layers.get(pageIndex + 1)?.syncImages?.();
+    this.#contentRevision += 1;
+    this.#history.record(
+      new ModifyImagesCommand({ pageIndex, changes: [{ image, before, after }] })
+    );
+    this.#notify();
+    return image;
   }
 
   /** 批量新增（克隆命令）：一次插入并只触发一次局部重绘/通知 */
@@ -2826,6 +2982,9 @@ export class Annotator {
    */
   applyStrokeSnapshots(pageIndex, changes, which = 'after') {
     if (!Array.isArray(changes) || changes.length === 0) return;
+    const zChanged = changes.some(
+      (change) => change.before?.zIndex !== change.after?.zIndex
+    );
     const layer = this.#layers.get(pageIndex + 1);
     const strokes = changes.map((change) => change.stroke);
     layer?.removeStrokesRendering(strokes, {
@@ -2839,6 +2998,7 @@ export class Annotator {
     layer?.restoreStrokesRendering(strokes, {
       immediate: strokes.length <= IMMEDIATE_REDRAW_STROKES,
     });
+    if (zChanged) layer?.rebuildVisibleTilesNow?.();
     this.#contentRevision += 1;
     this.#notify();
   }
@@ -2894,6 +3054,27 @@ export class Annotator {
     if (tool === 'select') {
       this.#onGestureStart?.();
       this.#selection.handlePointerDown(layer, event);
+      return;
+    }
+    if (tool === 'image') {
+      event.preventDefault();
+      const rect = layer.surface.getBoundingClientRect();
+      const [cssX, cssY] = layer.clientToCss(event.clientX, event.clientY, rect);
+      const pdf = layer.cssToPdfPoint(cssX, cssY);
+      if (!pdf) return;
+      // 图片来源（默认占位图/后续替换）由 UI 适配器负责；内核只报告落点，
+      // 保持模型/渲染/导出与“上传文件”彻底解耦。
+      window.dispatchEvent(
+        new CustomEvent('wutong:image-place', {
+          detail: {
+            pageIndex: layer.pageIndex,
+            pdfX: pdf[0],
+            pdfY: pdf[1],
+            clientX: event.clientX,
+            clientY: event.clientY,
+          },
+        })
+      );
       return;
     }
     // 落笔前停掉页面惯性滚动，避免边滑边写导致坐标错位
@@ -3076,7 +3257,7 @@ export class Annotator {
     }
     this.#eraseBatch = null;
     if (!batch) return;
-    if (batch.deleted.size > 0) {
+    if (batch.deleted.size > 0 || batch.images.size > 0) {
       const list = this.#ensureList(batch.layer.pageIndex);
       const entries = [...batch.deleted.values()].sort((a, b) => a.index - b.index);
       const restored = [];
@@ -3086,6 +3267,16 @@ export class Annotator {
         restored.push(entry.stroke);
       }
       batch.layer.restoreStrokesRendering(restored);
+      if (batch.images.size > 0) {
+        const imageList = this.#ensureImageList(batch.layer.pageIndex);
+        const imageEntries = [...batch.images.values()].sort((a, b) => a.index - b.index);
+        for (const entry of imageEntries) {
+          entry.image.pageIndex = batch.layer.pageIndex;
+          imageList.splice(Math.min(entry.index, imageList.length), 0, entry.image);
+        }
+        batch.layer.syncImages();
+        batch.layer.rebuildVisibleTilesNow();
+      }
       this.#notify();
     }
   }
@@ -3132,7 +3323,17 @@ export class Annotator {
       const list = this.#strokesByPage.get(layer.pageIndex) ?? [];
       const orderSnapshot = new Map();
       for (let i = 0; i < list.length; i++) orderSnapshot.set(list[i].id, i);
-      this.#eraseBatch = { layer, deleted: new Map(), orderSnapshot, active: 0 };
+      const imageList = this.#imagesByPage.get(layer.pageIndex) ?? [];
+      const imageOrderSnapshot = new Map();
+      for (let i = 0; i < imageList.length; i++) imageOrderSnapshot.set(imageList[i].id, i);
+      this.#eraseBatch = {
+        layer,
+        deleted: new Map(),
+        orderSnapshot,
+        images: new Map(),
+        imageOrderSnapshot,
+        active: 0,
+      };
     }
     this.#eraseBatch.active += 1;
     const session = {
@@ -3150,10 +3351,14 @@ export class Annotator {
     const batch = this.#eraseBatch;
     if (!batch || batch.layer !== session.layer) return;
     const layer = session.layer;
+    const scope = this.getScope('eraser');
     // 直接复用历史 AABB 索引做命中，不再构建/读取整页 ID 画布：
     // 首次擦除也不必等整页映射绘制完成，低端机上“按下即擦”更跟手。
-    const hits = layer.hitTestEraser(cssX, cssY, radius);
-    if (!hits.length) return;
+    const hits = layer
+      .hitTestEraser(cssX, cssY, radius)
+      .filter((stroke) =>
+        stroke.tool === 'highlighter' ? scope.highlighter : scope.pen
+      );
 
     const list = this.#strokesByPage.get(layer.pageIndex) ?? [];
     const removed = [];
@@ -3167,16 +3372,39 @@ export class Annotator {
       });
       removed.push(stroke);
     }
-    if (!removed.length) return;
+    if (removed.length) {
+      const current = removed
+        .map((stroke) => ({ stroke, index: list.findIndex((item) => item.id === stroke.id) }))
+        .filter((entry) => entry.index >= 0)
+        .sort((a, b) => b.index - a.index);
+      for (const entry of current) list.splice(entry.index, 1);
+      // 橡皮擦拖动：命中后立即在当前帧内局部重画被擦区域，笔迹不会等异步分块
+      layer.removeStrokesRendering(removed, { immediate: true });
+    }
 
-    const current = removed
-      .map((stroke) => ({ stroke, index: list.findIndex((item) => item.id === stroke.id) }))
-      .filter((entry) => entry.index >= 0)
-      .sort((a, b) => b.index - a.index);
-    for (const entry of current) list.splice(entry.index, 1);
-
-    // 橡皮擦拖动：命中后立即在当前帧内局部重画被擦区域，笔迹不会等异步分块
-    layer.removeStrokesRendering(removed, { immediate: true });
+    // 图片批注作用域：开启后橡皮擦靠近/划过图片即移除（同样进入撤销栈）。
+    let removedImages = 0;
+    if (scope.image) {
+      const imageList = this.#imagesByPage.get(layer.pageIndex) ?? [];
+      for (const image of [...(layer.images || [])]) {
+        if (batch.images.has(image.id)) continue;
+        const frame = imageAnnotationCssFrame(image, layer);
+        if (!imageFrameHitsCircle(frame, cssX, cssY, radius)) continue;
+        const index = imageList.findIndex((item) => item.id === image.id);
+        if (index < 0) continue;
+        batch.images.set(image.id, {
+          image,
+          index: batch.imageOrderSnapshot.get(image.id) ?? index,
+        });
+        imageList.splice(index, 1);
+        removedImages += 1;
+      }
+      if (removedImages > 0) {
+        layer.syncImages();
+        // 图片是笔迹 z-band 的分界，删图后需要把可见分块按新 band 重排。
+        layer.rebuildVisibleTilesNow();
+      }
+    }
     // 拖动擦除过程中不刷新 UI（最后一根手指抬起、命令进栈时统一通知），减少每帧 DOM 写入
   }
 
@@ -3228,9 +3456,21 @@ export class Annotator {
     batch.active -= 1;
     if (batch.active > 0) return; // 还有手指在擦，命令等全部抬起再记
     this.#eraseBatch = null;
-    if (batch.deleted.size > 0) {
-      const entries = [...batch.deleted.values()].sort((a, b) => a.index - b.index);
-      this.#history.record(new EraseStrokesCommand({ pageIndex: batch.layer.pageIndex, entries }));
+    if (batch.deleted.size > 0 || batch.images.size > 0) {
+      const commands = [];
+      if (batch.deleted.size > 0) {
+        const entries = [...batch.deleted.values()].sort((a, b) => a.index - b.index);
+        commands.push(new EraseStrokesCommand({ pageIndex: batch.layer.pageIndex, entries }));
+      }
+      if (batch.images.size > 0) {
+        const entries = [...batch.images.values()].sort((a, b) => a.index - b.index);
+        commands.push(new RemoveImagesCommand({ pageIndex: batch.layer.pageIndex, entries }));
+      }
+      this.#history.record(
+        commands.length === 1
+          ? commands[0]
+          : new CompositeCommand({ pageIndex: batch.layer.pageIndex, commands })
+      );
       // 拖动过程中不刷 UI；抬笔把命令记入历史后统一通知一次：
       // 导出/未保存状态与撤销按钮都要立刻反映“已经擦除”这一改动。
       this.#contentRevision += 1;
@@ -3257,6 +3497,53 @@ export class Annotator {
       this.#imagesByPage.set(pageIndex, list);
     }
     return list;
+  }
+
+  #strokeZ(stroke) {
+    const value = Number(stroke?.zIndex);
+    return Number.isFinite(value) ? value : 0;
+  }
+
+  #imageZ(image) {
+    const value = Number(image?.zIndex);
+    return Number.isFinite(value) ? value : 0;
+  }
+
+  /** 当前页所有批注（笔迹 + 图片）的最大统一层级。 */
+  #maxPageZ(pageIndex) {
+    let max = -Infinity;
+    for (const stroke of this.#strokesByPage.get(pageIndex) || []) {
+      max = Math.max(max, this.#strokeZ(stroke));
+    }
+    for (const image of this.#imagesByPage.get(pageIndex) || []) {
+      max = Math.max(max, this.#imageZ(image));
+    }
+    return max;
+  }
+
+  #minNonHighlighterZ(pageIndex) {
+    let min = Infinity;
+    for (const stroke of this.#strokesByPage.get(pageIndex) || []) {
+      if (stroke.tool === 'highlighter') continue;
+      min = Math.min(min, this.#strokeZ(stroke));
+    }
+    for (const image of this.#imagesByPage.get(pageIndex) || []) {
+      min = Math.min(min, this.#imageZ(image));
+    }
+    return min;
+  }
+
+  /**
+   * 新内容默认追加到最顶层。荧光笔保留“叠放：下方”设置时，把新荧光笔放到
+   * 所有非荧光笔批注的下方（仍高于已有下置荧光笔），但同样走统一的 zIndex。
+   */
+  #allocateZIndex(pageIndex, tool) {
+    if (tool === 'highlighter' && this.#tools.highlighter.layerOrder === 'below') {
+      const minOther = this.#minNonHighlighterZ(pageIndex);
+      if (Number.isFinite(minOther)) return minOther - 0.5;
+    }
+    const max = this.#maxPageZ(pageIndex);
+    return Number.isFinite(max) ? max + 1 : 0;
   }
 
   #scheduleActiveDraw() {
@@ -3291,6 +3578,7 @@ export class Annotator {
       return;
     }
     const pageIndex = stroke.pageIndex;
+    stroke.zIndex = this.#allocateZIndex(pageIndex, stroke.tool);
     const list = this.#ensureList(pageIndex);
     this.#history.execute(new AddStrokeCommand({ pageIndex, stroke, index: list.length }));
     this.#endInteractionIfIdle();

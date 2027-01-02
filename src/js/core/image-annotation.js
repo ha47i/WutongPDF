@@ -493,6 +493,26 @@ export function imageFrameHitsPolygon(frame, polygon) {
   return false;
 }
 
+/** 点（带橡皮擦半径）是否命中图片定向框：内部或距任一边 <= radius。 */
+export function imageFrameHitsCircle(frame, x, y, radius) {
+  const corners = imageFrameCorners(frame);
+  if (pointInPolygon(x, y, corners)) return true;
+  let minDistance = Infinity;
+  for (let i = 0; i < 4; i += 1) {
+    const a = corners[i];
+    const b = corners[(i + 1) % 4];
+    const dx = b.x - a.x;
+    const dy = b.y - a.y;
+    const lengthSq = dx * dx + dy * dy;
+    let t = lengthSq > 0 ? ((x - a.x) * dx + (y - a.y) * dy) / lengthSq : 0;
+    t = Math.max(0, Math.min(1, t));
+    const px = a.x + dx * t;
+    const py = a.y + dy * t;
+    minDistance = Math.min(minDistance, Math.hypot(x - px, y - py));
+  }
+  return minDistance <= radius;
+}
+
 /** region: {kind:'rect', rect} 或 {kind:'lasso', polygon} */
 export function imageAnnotationHitsRegion(image, layer, region) {
   const frame = imageAnnotationCssFrame(image, layer);
@@ -601,6 +621,9 @@ export const IMAGE_SNAPSHOT_FIELDS = [
   'flipY',
 ];
 
+/** 图片内容字段：只在“替换图片”命令中按引用快照，普通拖拽/样式快照不包含。 */
+export const IMAGE_CONTENT_FIELDS = ['imageData', 'meta'];
+
 export function captureImageSnapshot(image, keys = null) {
   const fields = keys || IMAGE_SNAPSHOT_FIELDS;
   const snapshot = {};
@@ -620,6 +643,9 @@ export function applyImageSnapshot(image, snapshot) {
     if (!(key in snapshot)) continue;
     if (key === 'rect') image.rect = snapshot.rect ? { ...snapshot.rect } : snapshot.rect;
     else image[key] = snapshot[key];
+  }
+  for (const key of IMAGE_CONTENT_FIELDS) {
+    if (key in snapshot) image[key] = snapshot[key];
   }
 }
 

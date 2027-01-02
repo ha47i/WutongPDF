@@ -279,15 +279,22 @@
     <!-- 擦除 -->
     <div class="p-body" data-p="4">
       <div class="row"> <span class="lbl">半径</span> <input type="range" min="4" max="40" step="1" value="12"> <span class="val">12.0</span>
-      </div> <button class="danger">清除整页</button>
-      <p class="hint">仅擦除手写标注，不影响页面内容</p>
+      </div>
+      <div class="row" style="margin-top:0"> <span class="lbl">作用域</span> <button type="button" class="switch on" data-scope-tool="eraser" data-scope="pen" aria-pressed="true"></button> <span class="switch-desc">普通笔迹</span> </div>
+      <div class="row"> <span class="lbl"></span> <button type="button" class="switch on" data-scope-tool="eraser" data-scope="highlighter" aria-pressed="true"></button> <span class="switch-desc">荧光笔迹</span> </div>
+      <div class="row"> <span class="lbl"></span> <button type="button" class="switch" data-scope-tool="eraser" data-scope="image" aria-pressed="false"></button> <span class="switch-desc">图片批注</span> </div>
+      <button class="danger">清除整页</button>
+      <p class="hint">按作用域擦除对应批注，不影响页面内容</p>
     </div>
     <!-- 选择 -->
     <div class="p-body" data-p="0">
       <div class="row" style="margin-top: 0;"> <span class="lbl">方式</span>
         <div class="seg selection-mode-seg"><button class="on" data-select-mode="rect">矩形选择</button><button data-select-mode="lasso">画圈选择</button></div>
       </div>
-      <p class="hint">在画布上拖出矩形或圈出区域，选中后可在蓝色边框下方的菜单里批量调整；拖动选框可移动.</p>
+      <div class="row"> <span class="lbl">作用域</span> <button type="button" class="switch on" data-scope-tool="select" data-scope="pen" aria-pressed="true"></button> <span class="switch-desc">普通笔迹</span> </div>
+      <div class="row"> <span class="lbl"></span> <button type="button" class="switch on" data-scope-tool="select" data-scope="highlighter" aria-pressed="true"></button> <span class="switch-desc">荧光笔迹</span> </div>
+      <div class="row"> <span class="lbl"></span> <button type="button" class="switch" data-scope-tool="select" data-scope="image" aria-pressed="false"></button> <span class="switch-desc">图片批注</span> </div>
+      <p class="hint">在画布上拖出矩形或圈出区域，选中后可在蓝色边框下方的菜单里批量调整；拖动选框可移动。图片批注仍可单击选择。</p>
     </div>
   </div>
   <!-- 窄屏更多菜单（底部） -->
@@ -309,8 +316,9 @@
           <button class="item selected lit" data-i="2" aria-pressed="true"> <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"> <path d="M17 3a2.85 2.83 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5Z"/><path d="m15 5 4 4"/> </svg> <span class="label"><span class="txt">书写</span><span class="tri"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 15 12 9 18 15"/></svg></span></span> </button>
           <button class="item" data-i="3" aria-pressed="false"> <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"> <path d="m9 11-6 6v3h9l3-3"/><path d="m22 12-4.6 4.6a2 2 0 0 1-2.8 0l-5.2-5.2a2 2 0 0 1 0-2.8L14 4"/> </svg> <span class="label"><span class="txt">荧光</span><span class="tri"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 15 12 9 18 15"/></svg></span></span> </button>
           <button class="item" data-i="4" aria-pressed="false"> <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"> <path d="m7 21-4.3-4.3c-1-1-1-2.5 0-3.4l9.6-9.6c1-1 2.5-1 3.4 0l5.6 5.6c1 1 1 2.5 0 3.4L13 21"/> <path d="M22 21H7"/><path d="m5 11 9 9"/> </svg> <span class="label"><span class="txt">擦除</span><span class="tri"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 15 12 9 18 15"/></svg></span></span> </button>
+          <button class="item" data-i="5" data-tool="image" aria-pressed="false" title="添加图片批注"> <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"> <rect x="3" y="4" width="18" height="16" rx="2"/> <circle cx="8.5" cy="9.5" r="1.5"/> <polyline points="21 16 16 11 6 20"/> </svg> <span class="label"><span class="txt">图片</span></span> </button>
         </div></nav>
-    <nav class="dock side"> <button class="act"> <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"> <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/> <polyline points="14 2 14 8 20 8"/><line x1="12" y1="18" x2="12" y2="12"/><line x1="9" y1="15" x2="15" y2="15"/> </svg> <span>添加页</span> </button> <button class="act"> <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"> <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/> <polyline points="14 2 14 8 20 8"/><line x1="9" y1="15" x2="15" y2="15"/> </svg> <span>删除页</span> </button> <button class="act" id="btnInsertImage" title="插入图片批注"> <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"> <rect x="3" y="4" width="18" height="16" rx="2"/> <circle cx="8.5" cy="9.5" r="1.5"/> <polyline points="21 16 16 11 6 20"/> </svg> <span>图片</span> </button>
+    <nav class="dock side"> <button class="act"> <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"> <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/> <polyline points="14 2 14 8 20 8"/><line x1="12" y1="18" x2="12" y2="12"/><line x1="9" y1="15" x2="15" y2="15"/> </svg> <span>添加页</span> </button> <button class="act"> <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"> <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/> <polyline points="14 2 14 8 20 8"/><line x1="9" y1="15" x2="15" y2="15"/> </svg> <span>删除页</span> </button>
     </nav>
     <div id="moreWrap">
       <nav class="dock more-dock"> <button class="more-btn" id="moreBtn"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="5" cy="12" r="1.6"/><circle cx="12" cy="12" r="1.6"/><circle cx="19" cy="12" r="1.6"/></svg> <span>更多</span> </button>

@@ -66,6 +66,64 @@ function ensureLib() {
   return PDF;
 }
 
+/**
+ * 清理 PDF 中不再被任何对象引用的对象（尤其是删除图片批注后的图片 XObject、
+ * Appearance 流和整份 base64 元数据）。pdf-lib 的 save() 会序列化 context 里的
+ * 所有已注册对象，包括孤儿对象，所以不主动回收的话，删图后文件体积不会变小。
+ *
+ * 从 trailer 的 Root / Info / Encrypt 出发遍历 PDF 对象图；只保留真正可达的对象。
+ */
+function pruneUnreachableObjects(pdfDoc, lib) {
+  const { PDFRef, PDFDict, PDFArray, PDFStream } = lib;
+  const context = pdfDoc.context;
+  const reachable = new Set();
+  const pending = [];
+
+  const visit = (obj) => {
+    if (!obj) return;
+    if (obj instanceof PDFRef) {
+      if (reachable.has(obj)) return;
+      reachable.add(obj);
+      pending.push(obj);
+      return;
+    }
+    if (obj instanceof PDFDict) {
+      for (const value of obj.values()) visit(value);
+      return;
+    }
+    if (obj instanceof PDFArray) {
+      for (const value of obj.asArray()) visit(value);
+      return;
+    }
+    if (obj instanceof PDFStream) {
+      visit(obj.dict);
+    }
+  };
+
+  for (const key of ['Root', 'Info', 'Encrypt']) {
+    const root = context.trailerInfo?.[key];
+    if (root) visit(root);
+  }
+  // trailer 也可能直接放 dict；处理这种情况
+  for (const key of ['Root', 'Info', 'Encrypt']) {
+    const root = context.trailerInfo?.[key];
+    if (!root) continue;
+    if (!(root instanceof PDFRef)) visit(root);
+  }
+  while (pending.length) {
+    const ref = pending.pop();
+    visit(context.lookup(ref));
+  }
+
+  let pruned = 0;
+  for (const [ref] of context.enumerateIndirectObjects().slice()) {
+    if (reachable.has(ref)) continue;
+    context.delete(ref);
+    pruned += 1;
+  }
+  return pruned;
+}
+
 async function buildPdf({ buffer, annotations, meta, pages = null, requestId }) {
   currentRequestId = Number(requestId) || 0;
   try {
@@ -170,6 +228,7 @@ async function buildPdf({ buffer, annotations, meta, pages = null, requestId }) 
       arrowCount: 0,
       rotatedPages: 0,
       fingerprints: 0,
+      prunedObjects: 0,
     };
     let doneAnnotations = 0;
     const stamp = createStamp();
@@ -185,51 +244,48 @@ async function buildPdf({ buffer, annotations, meta, pages = null, requestId }) 
       const page = pdfPages[pageIndex];
       const pageRotation = getPageRotation(page);
       if (pageRotation !== 0) stats.rotatedPages += 1;
-      // PDF 里注释的叠放 = Annots 数组顺序；按应用内的三组层级排序后写入，
-      // 这样导出后「荧光笔在普通笔迹上/下」的观感与编辑器里完全一致。
-      const strokes = orderStrokesForWrite(strokesByPage.get(pageIndex) || []);
-      const images = orderImagesForWrite(imagesByPage.get(pageIndex) || []);
+      // PDF 里注释的叠放 = Annots 数组顺序：所有笔迹/荧光笔/图片按同一个 zIndex 排序后
+      // 依次写入，因此应用内调整层级会原样反映到 PDF（普通笔迹与荧光笔也在同一序列里）。
+      const pageStrokes = strokesByPage.get(pageIndex) || [];
+      const pageImages = imagesByPage.get(pageIndex) || [];
+      const ordered = orderAnnotationsForWrite(pageStrokes, pageImages);
       const annotationLayers = [];
 
-      for (const stroke of strokes) {
-        const ok = addInkAnnotation({
-          pdfDoc,
-          context,
-          page,
-          stroke,
-          pageIndex,
-          pageRotation,
-          stamp,
-          stats,
-        });
-        stats.annotations += ok ? 1 : 0;
-        if (ok && stroke.__writtenNm) {
-          annotationLayers.push({
-            nm: stroke.__writtenNm,
-            layerOrder: stroke.tool === 'highlighter' ? (stroke.layerOrder === 'above' ? 'above' : 'below') : 'pen',
+      for (const item of ordered) {
+        if (item.kind === 'stroke') {
+          const stroke = item.value;
+          const ok = addInkAnnotation({
+            pdfDoc,
+            context,
+            page,
+            stroke,
+            pageIndex,
+            pageRotation,
+            stamp,
+            stats,
           });
+          stats.annotations += ok ? 1 : 0;
+          if (ok && stroke.__writtenNm) {
+            annotationLayers.push({
+              nm: stroke.__writtenNm,
+              layerOrder: stroke.tool === 'highlighter' ? (stroke.layerOrder === 'above' ? 'above' : 'below') : 'pen',
+            });
+          }
+        } else {
+          const image = item.value;
+          const ok = await addImageAnnotation({
+            pdfDoc,
+            context,
+            page,
+            image,
+            pageIndex,
+            pageRotation,
+            stamp,
+            stats,
+          });
+          if (!ok) throw new Error(`图片批注写入失败：${image?.id || '(缺少 id)'}`);
+          stats.images += 1;
         }
-        doneAnnotations += 1;
-        if (doneAnnotations % 6 === 0 || doneAnnotations === totalAnnotations) {
-          const percent = 8 + Math.round((doneAnnotations / Math.max(1, totalAnnotations)) * 70);
-          postProgress('annotate', percent, `写入批注 ${doneAnnotations}/${totalAnnotations} · 第 ${pageIndex + 1} 页`);
-          await yieldTick();
-        }
-      }
-
-      for (const image of images) {
-        const ok = await addImageAnnotation({
-          pdfDoc,
-          context,
-          page,
-          image,
-          pageIndex,
-          pageRotation,
-          stamp,
-          stats,
-        });
-        if (!ok) throw new Error(`图片批注写入失败：${image?.id || '(缺少 id)'}`);
-        stats.images += 1;
         doneAnnotations += 1;
         if (doneAnnotations % 3 === 0 || doneAnnotations === totalAnnotations) {
           const percent = 8 + Math.round((doneAnnotations / Math.max(1, totalAnnotations)) * 70);
@@ -244,7 +300,7 @@ async function buildPdf({ buffer, annotations, meta, pages = null, requestId }) 
         page,
         pageIndex,
         pageRotation,
-        annotationCount: strokes.length + images.length,
+        annotationCount: ordered.length,
         annotationLayers,
         appMeta,
         stats,
@@ -304,6 +360,8 @@ async function buildPdf({ buffer, annotations, meta, pages = null, requestId }) 
       }
     }
 
+    // 删除图片/批注后回收孤儿对象，确保文件真正变小而不是只移除引用。
+    stats.prunedObjects = pruneUnreachableObjects(pdfDoc, lib);
     postProgress('save', 82, '重新打包 PDF…');
     await yieldTick();
 
@@ -373,6 +431,9 @@ async function importPdf({ buffer, requestId }) {
         const keptEntries = [];
         const pageStrokes = [];
         const pageImages = [];
+        // PDF 的 Annots 数组顺序就是最终视觉叠放顺序：按读取顺序写入统一 zIndex，
+        // 这样普通笔迹、荧光笔和图片重新导入后仍保持相对层级，也能继续上下移动。
+        let pageOrder = 0;
         let removedOnPage = 0;
         for (const entry of snapshot) {
           const dict = entry instanceof PDFRef ? context.lookup(entry) : entry;
@@ -385,6 +446,8 @@ async function importPdf({ buffer, requestId }) {
           // 本应用导出的图片批注：Stamp + 自定义元数据，优先还原并移除原批注
           const importedImage = parseImportedImage({ lib, context, dict, pageIndex, nm });
           if (importedImage) {
+            importedImage.zIndex = pageOrder;
+            pageOrder += 1;
             pageImages.push(importedImage);
             stats.extracted += 1;
             stats.extractedImages += 1;
@@ -404,6 +467,7 @@ async function importPdf({ buffer, requestId }) {
             keptEntries.push(entry);
             continue;
           }
+          for (const stroke of strokes) stroke.zIndex = pageOrder++;
           pageStrokes.push(...strokes);
           stats.extracted += 1;
           stats.extractedStrokes += strokes.length;
@@ -444,6 +508,9 @@ async function importPdf({ buffer, requestId }) {
       );
       return;
     }
+    // 已移除的图片/Ink 批注对象仍留在 pdf-lib context 中；保存前彻底回收，
+    // 否则重新导入一份含大图的文件时，“干净底图”仍然巨大。
+    stats.prunedObjects = pruneUnreachableObjects(pdfDoc, lib);
     postProgress('import', 88, '生成干净底图…');
     await yieldTick();
     const bytes = await pdfDoc.save({ useObjectStreams: false, addDefaultPage: false });
@@ -757,6 +824,30 @@ function orderImagesForWrite(images) {
     .map((image, index) => ({ image, index, zIndex: Number(image?.zIndex) || 0 }))
     .sort((a, b) => a.zIndex - b.zIndex || a.index - b.index)
     .map((item) => item.image);
+}
+
+/**
+ * 统一层级排序：笔迹、荧光笔、图片全部按 zIndex 升序写入同一组 Annots。
+ * 相同 zIndex（极少见）时按“笔迹在前、图片在后”的稳定顺序处理，与应用内
+ * “图片 z=2j+1、笔迹带 z=2k”的渲染规则一致。后写入的注释覆盖先写入的。
+ */
+function orderAnnotationsForWrite(strokes, images) {
+  return [
+    ...strokes.map((stroke, index) => ({
+      kind: 'stroke',
+      value: stroke,
+      index,
+      typeOrder: 0,
+      zIndex: Number.isFinite(Number(stroke?.zIndex)) ? Number(stroke.zIndex) : 0,
+    })),
+    ...images.map((image, index) => ({
+      kind: 'image',
+      value: image,
+      index,
+      typeOrder: 1,
+      zIndex: Number.isFinite(Number(image?.zIndex)) ? Number(image.zIndex) : 0,
+    })),
+  ].sort((a, b) => a.zIndex - b.zIndex || a.typeOrder - b.typeOrder || a.index - b.index);
 }
 
 function normalizeImageRotationDegrees(value) {

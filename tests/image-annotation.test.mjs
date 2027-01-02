@@ -3,8 +3,11 @@ import assert from 'node:assert/strict';
 
 import {
   IMAGE_ID_PREFIX,
+  IMAGE_CONTENT_FIELDS,
+  IMAGE_SNAPSHOT_FIELDS,
   MAX_IMAGE_DIMENSION,
   applyAltTextHook,
+  applyImageSnapshot,
   buildExportMetadata,
   bytesToBase64,
   bytesToImageData,
@@ -120,6 +123,22 @@ test('image model: 快照只保存几何/样式字段，不复制 base64', () =>
   assert.equal(sameImageSnapshot(snapshot, captureImageSnapshot(annotation)), true);
   snapshot.rect.x += 10;
   assert.equal(sameImageSnapshot(snapshot, captureImageSnapshot(annotation)), false);
+});
+
+test('image model: 替换图片只在内容快照中按引用保存 imageData/meta 并可还原', () => {
+  const annotation = makeAnnotation();
+  const before = annotation.imageData;
+  const contentSnapshot = captureImageSnapshot(annotation, [
+    ...IMAGE_SNAPSHOT_FIELDS,
+    ...IMAGE_CONTENT_FIELDS,
+  ]);
+  assert.equal(contentSnapshot.imageData, before);
+  assert.equal(contentSnapshot.meta, annotation.meta);
+  annotation.imageData = { base64: 'bmV3', mimeType: 'image/png' };
+  annotation.meta = { ...annotation.meta, originalFileName: 'replacement.png' };
+  applyImageSnapshot(annotation, contentSnapshot);
+  assert.equal(annotation.imageData, before);
+  assert.equal(annotation.meta.originalFileName, 'hello.png');
 });
 
 test('image model: 导出元数据钩子和 Alt Text 钩子', () => {
