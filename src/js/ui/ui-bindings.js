@@ -58,6 +58,7 @@ export function initUiBindings(app) {
     jumpSlider: $('#jumpSlider'),
     jumpSliderVal: $('#jumpSliderVal'),
     btnJumpGo: $('#btnJumpGo'),
+    newDocPanel: $('#newDocPanel'),
     searchPanel: $('#searchPanel'),
     searchInput: $('#searchInput'),
     btnSearchGo: $('#btnSearchGo'),
@@ -216,6 +217,9 @@ export function initUiBindings(app) {
         offset: 10,
         translateX: true,
       });
+    }
+    if (ui.newDocPanel?.classList.contains('open')) {
+      positionCentered(ui.newDocPanel, ui.btnAnnot, { offset: 10, translateX: true });
     }
     if (ui.searchPanel?.classList.contains('open')) {
       positionCentered(ui.searchPanel, resolveAnchor(state.searchAnchor, ui.btnMore), {
@@ -1529,6 +1533,7 @@ export function initUiBindings(app) {
       const total = Number(legacyEl('page-total')?.textContent) || app.viewer.pageCount || 0;
       const zoom = (legacyEl('zoom-label')?.textContent || `${app.viewer.zoomPercent}%`).trim();
       const annotating = body.classList.contains('mode-annotate');
+      const welcome = !annotating && app.isWelcomeDocument === true;
       const activeTool = app.annotator?.activeTool || 'pen';
       const dirty = (legacyEl('export-btn')?.textContent || '').includes('*');
       const saving = document.documentElement.classList.contains('is-saving');
@@ -1553,6 +1558,7 @@ export function initUiBindings(app) {
         app.viewer.pageCount > 0 ? Math.round(app.viewer.zoomPercent) : 100,
         zoom,
         annotating,
+        welcome,
         activeTool,
         dirty,
         saving,
@@ -1581,8 +1587,21 @@ export function initUiBindings(app) {
       body.classList.toggle('annotating', annotating);
       body.classList.toggle('browse-mode', !annotating);
       ui.btnAnnot?.classList.toggle('on', annotating);
-      if (ui.annotLong) ui.annotLong.textContent = annotating ? '退出批注' : '批注模式';
-      if (ui.annotShort) ui.annotShort.textContent = annotating ? '退出' : '批注';
+      if (ui.annotLong) {
+        ui.annotLong.textContent = annotating
+          ? '退出批注'
+          : welcome
+            ? '新建批注文档'
+            : '批注模式';
+      }
+      if (ui.annotShort) ui.annotShort.textContent = annotating ? '退出' : welcome ? '新建' : '批注';
+      if (ui.btnAnnot) {
+        ui.btnAnnot.title = annotating
+          ? '退出批注模式'
+          : welcome
+            ? '新建批注文档'
+            : '批注模式';
+      }
 
       if (state.lastTool !== activeTool) {
         state.lastTool = activeTool;
@@ -1796,6 +1815,18 @@ export function initUiBindings(app) {
   }
   setupLayoutMenuItems();
 
+  async function openNewInstance() {
+    try {
+      const opened = await app.platform?.newWindow?.();
+      if (!opened) {
+        showToast('无法创建新实例，请检查浏览器的弹出窗口拦截设置', 3200);
+      }
+    } catch (error) {
+      console.error('[app] 创建新实例失败', error);
+      showToast(`创建新实例失败：${error?.message || error}`, 3600);
+    }
+  }
+
   function runTopMore(action) {
     // 切换颜色模式时保持更多菜单打开，方便连续切换
         if (!['theme', 'guides', 'debug', 'language', 'rotate', 'zoomin', 'zoomout'].includes(action)) {
@@ -1806,6 +1837,7 @@ export function initUiBindings(app) {
       case 'toc': openToc(); break;
       case 'save': void (app.saveFile ? app.saveFile() : app.exportPdf?.()); break;
       case 'saveas': void (app.saveFileAs ? app.saveFileAs() : app.savePdfAs?.()); break;
+      case 'newinstance': void openNewInstance(); break;
       case 'jump': openJumpPanel(); break;
       case 'search': openSearchPanel(); break;
       case 'zoomin': app.viewer.zoomIn(); break;
@@ -1830,6 +1862,7 @@ export function initUiBindings(app) {
   /* ---------------- 面板通用 ---------------- */
   function closePanels() {
     ui.jumpPanel?.classList.remove('open');
+    ui.newDocPanel?.classList.remove('open');
     ui.btnPageNum?.classList.remove('on');
     $$('.flat[data-p]').forEach((b) => b.classList.remove('on'));
     ui.btnToc?.classList.remove('on');
@@ -1872,6 +1905,37 @@ export function initUiBindings(app) {
     layoutFloats();
     ui.jumpInput?.focus();
   }
+
+  function openNewDocPanel() {
+    if (!ui.newDocPanel) return;
+    if (ui.newDocPanel.classList.contains('open')) {
+      ui.newDocPanel.classList.remove('open');
+      return;
+    }
+    closePanels();
+    ui.newDocPanel.classList.add('open');
+    layoutFloats();
+    requestAnimationFrame(() => layoutFloats());
+  }
+
+  window.addEventListener('wutong:new-document-request', () => openNewDocPanel());
+  $$('#newDocPanel [data-newdoc-ratio]').forEach((button) => {
+    safeOn(button, 'click', async () => {
+      const ratio = button.dataset.newdocRatio;
+      if (!ratio || typeof app.createNewAnnotationDocument !== 'function') return;
+      const buttons = $$('#newDocPanel [data-newdoc-ratio]');
+      buttons.forEach((item) => { item.disabled = true; });
+      ui.newDocPanel?.classList.remove('open');
+      try {
+        await app.createNewAnnotationDocument(ratio);
+      } catch (error) {
+        console.error('[new-doc] 新建批注文档失败', error);
+        showToast(`新建批注文档失败：${error?.message || error}`, 3600);
+      } finally {
+        buttons.forEach((item) => { item.disabled = false; });
+      }
+    });
+  });
 
   function openSearchPanel(anchor = ui.btnMore) {
     if (document.body.classList.contains('mode-annotate')) {
@@ -3179,6 +3243,13 @@ export function initUiBindings(app) {
     if (ui.searchPanel?.classList.contains('open') && !ui.searchPanel.contains(target) && !target.closest('[data-p="search"]')) {
       ui.searchPanel.classList.remove('open');
       document.querySelector('.flat[data-p="search"]')?.classList.remove('on');
+    }
+    if (
+      ui.newDocPanel?.classList.contains('open') &&
+      !ui.newDocPanel.contains(target) &&
+      !ui.btnAnnot?.contains(target)
+    ) {
+      ui.newDocPanel.classList.remove('open');
     }
   });
 

@@ -220,6 +220,7 @@ export class AnnotateSelection {
   #stylePreview = null;
   #previewRaf = 0;
   #layoutRaf = 0;
+  #menuShowTimer = 0;
   #internal = false;
   #interactionBusy = false;
   #destroyed = false;
@@ -448,6 +449,7 @@ export class AnnotateSelection {
     if (this.#destroyed || !layer?.ready) return false;
     if (event.pointerType === 'mouse' && event.button !== 0) return false;
     if (this.#gesture) return true;
+    this.#cancelMenuShow();
     event.preventDefault();
     const rect = layer.surface.getBoundingClientRect();
     const [cssX, cssY] = layer.clientToCss(event.clientX, event.clientY, rect);
@@ -522,7 +524,9 @@ export class AnnotateSelection {
       } catch {
         // ignore
       }
-      this.#showMenu();
+      // 延迟到本次点击事件派发完成后再显示菜单：否则菜单若正好盖在选框上，
+      // 浏览器可能把同一次点击命中到刚出现的菜单按钮，造成“菜单未出现却执行功能”。
+      this.#scheduleShowMenu();
     } else {
       gesture.currentX = cssX;
       gesture.currentY = cssY;
@@ -2145,6 +2149,7 @@ export class AnnotateSelection {
   }
 
   #hideMenu() {
+    this.#cancelMenuShow();
     this.#menuVisible = false;
     const menu = this.#menu;
     if (!menu) return;
@@ -2160,6 +2165,21 @@ export class AnnotateSelection {
     if (!this.#hasSelection()) return;
     this.#menuVisible = true;
     this.#layoutMenu();
+  }
+
+  #cancelMenuShow() {
+    if (!this.#menuShowTimer) return;
+    clearTimeout(this.#menuShowTimer);
+    this.#menuShowTimer = 0;
+  }
+
+  #scheduleShowMenu() {
+    this.#cancelMenuShow();
+    this.#menuShowTimer = window.setTimeout(() => {
+      this.#menuShowTimer = 0;
+      if (this.#destroyed || this.#gesture || !this.#hasSelection()) return;
+      this.#showMenu();
+    }, 0);
   }
 
   #layoutMenu() {
@@ -2272,6 +2292,8 @@ export class AnnotateSelection {
     // 直接复用现有“更多”菜单的外观、悬停/按压动画与深浅主题变量。
     menu.className = 'more-menu top-menu';
     menu.id = 'selectionActionMenu';
+    // 选区菜单必须瞬间达到可见态：淡入期间若已可点击，会出现“菜单还没出现却点到按钮”。
+    menu.style.transition = 'none';
     menu.setAttribute('role', 'toolbar');
     menu.setAttribute('aria-label', '选区操作');
     for (const item of MENU_ITEMS) {

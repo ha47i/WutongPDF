@@ -30,6 +30,23 @@ if (uiTuning.dockMovingColorLight) rootStyle.setProperty('--dock-moving-light', 
 if (uiTuning.dockMovingColorDark) rootStyle.setProperty('--dock-moving-dark', uiTuning.dockMovingColorDark);
 
 const TEST_PDF_URL = encodeURI('./Welcome.pdf');
+/** “新建批注文档”可选的纸张比例模板（与 assets 下的空白 PDF 对应） */
+const NEW_DOCUMENT_TEMPLATES = {
+  a4: { label: 'A4纸', file: 'a4.pdf' },
+  '1:1': { label: '1:1', file: '1-1.pdf' },
+  '4:3': { label: '4:3', file: '4-3.pdf' },
+  '16:9': { label: '16:9', file: '16-9.pdf' },
+};
+
+function pad2(value) {
+  return String(value).padStart(2, '0');
+}
+
+/** 新批注文档文件名：新批注文档-[年月日时分].pdf，示例 270101-2359 */
+function newAnnotationDocumentName(date = new Date()) {
+  const stamp = `${pad2(date.getFullYear() % 100)}${pad2(date.getMonth() + 1)}${pad2(date.getDate())}-${pad2(date.getHours())}${pad2(date.getMinutes())}`;
+  return `新批注文档-${stamp}.pdf`;
+}
 
 const $ = (id) => document.getElementById(id);
 
@@ -125,6 +142,10 @@ let documentInfo = {};
 let documentMetadataTouched = false;
 /** 当前文档在磁盘上的绝对路径；Web 端恒为 null。覆盖保存必须依赖它 */
 let currentFilePath = null;
+/** 当前是否仍是启动时自动加载的 Welcome 示例（尚未打开任何用户 PDF） */
+let isWelcomeDocument = false;
+/** 当前是否由“新建批注文档”创建；用于保留原始文件名，不用“已编辑-”前缀 */
+let isNewDocument = false;
 
 /* ---------- 多窗口“同一文档只保留一个窗口”的跨实例探测 ----------
  * Tauri 多实例共享同一 WebView2 数据目录，BroadcastChannel 可在窗口进程间通信。
@@ -492,26 +513,70 @@ async function openSource(source, label, { keepAnnotations = false } = {}) {
  * 阶段八的“外部批注提取 + 干净底图”只在进入批注模式时做：
  * 普通打开/浏览保持原 PDF（含所有批注），不产生 Worker 解析与文件重写成本。
  */
-async function openBuffer(buffer, label, { path = null } = {}) {
+async function openBuffer(
+  buffer,
+  label,
+  { path = null, isWelcome = false, isNewDocument: newDocument = false } = {}
+) {
   const seed = buffer.slice(0);
   documentStore.set(seed, label);
   // 保留原始磁盘路径：覆盖保存、窗口标题、另存为的默认目录都靠它
   currentFilePath = path || null;
+  isWelcomeDocument = isWelcome;
+  isNewDocument = newDocument;
   stage8Prepared = false;
   const ok = await openSource({ data: new Uint8Array(buffer) }, label);
   if (!ok) {
     documentStore.clear();
     currentFilePath = null;
+    isWelcomeDocument = false;
+    isNewDocument = false;
     syncDocumentTitle();
   }
   return ok;
 }
 
 /** 从 URL 取字节再走 openBuffer：示例文件也保留种子，便于后续保存流程调试 */
-async function openUrl(url, label) {
+async function openUrl(url, label, options = {}) {
   const response = await fetch(url, { cache: 'no-store' });
   if (!response.ok) throw new Error(`HTTP ${response.status}`);
-  await openBuffer(await response.arrayBuffer(), label);
+  await openBuffer(await response.arrayBuffer(), label, options);
+}
+
+/**
+ * 从默认 Welcome 文档创建新的空白批注文档：
+ * 读取 assets 中对应比例的模板 → 打开为“新批注文档-YYMMDD-HHmm.pdf” → 自动进入批注模式。
+ * 新文档没有磁盘路径，第一次保存由各平台走“另存为/下载”，之后沿用返回路径覆盖保存。
+ */
+async function createNewAnnotationDocument(ratioKey) {
+  if (pdfBusy || modeController.busy) return false;
+  const template = NEW_DOCUMENT_TEMPLATES[ratioKey];
+  if (!template) return false;
+  if (!isWelcomeDocument) {
+    setStatus('当前不是默认 Welcome 文档，无需新建批注文档');
+    return false;
+  }
+  try {
+    setStatus(`正在创建新批注文档（${template.label}）…`);
+    const url = new URL(`../assets/${template.file}`, import.meta.url);
+    url.search = new URL(import.meta.url).search;
+    const response = await fetch(url, { cache: 'no-store' });
+    if (!response.ok) throw new Error(`HTTP ${response.status}`);
+    const label = newAnnotationDocumentName();
+    const opened = await openBuffer(await response.arrayBuffer(), label, {
+      isNewDocument: true,
+    });
+    if (!opened) return false;
+    if (!modeController.isAnnotating) {
+      await modeController.enter({ beforeSwitch: prepareStage8ForAnnotate });
+    }
+    setStatus(`已新建批注文档：${label}`);
+    return true;
+  } catch (error) {
+    console.error('[new-doc] 新建批注文档失败', error);
+    setStatus(`新建批注文档失败：${error?.message || error}`);
+    return false;
+  }
 }
 
 /**
@@ -804,7 +869,10 @@ async function saveCurrentDocument({ saveAs = false, fullScreen = false } = {}) 
   const exportDocName = documentStore.name;
   const strokeCount = annotations.reduce((sum, page) => sum + page.strokes.length, 0);
   const imageCount = annotations.reduce((sum, page) => sum + (page.images?.length || 0), 0);
-  const filename = exportFileName(exportDocName);
+  // 新建批注文档保留自身文件名；普通打开的原文档导出时才加“已编辑-”前缀。
+  const filename = isNewDocument
+    ? exportDocName || '新批注文档.pdf'
+    : exportFileName(exportDocName);
 
   const overwriting = platform.isTauri && !!currentFilePath && !saveAs;
   const willAskPath = platform.isTauri && !overwriting;
@@ -1598,6 +1666,11 @@ window.addEventListener('keydown', (event) => {
 // 阶段七：从批注模式退出时先静默保存批注，再用新 PDF 重载浏览模式。
 els.annotateBtn.addEventListener('click', () => {
   if (pdfBusy || modeController.busy) return;
+  if (!modeController.isAnnotating && isWelcomeDocument) {
+    // 默认 Welcome 文档不是用户 PDF：改为选择比例新建批注文档。
+    window.dispatchEvent(new CustomEvent('wutong:new-document-request'));
+    return;
+  }
   if (modeController.isAnnotating) {
     void exitAnnotateWithSilentSave();
   } else {
@@ -1684,10 +1757,12 @@ function startApplication() {
     }
     if (externalOpenDuringStartup) return false;
     try {
-      await openUrl(TEST_PDF_URL, '测试.pdf');
+      await openUrl(TEST_PDF_URL, 'Welcome.pdf', { isWelcome: true });
     } catch (error) {
       console.warn('[pdf] 示例文件读取失败，退回 URL 直连（此路径不保留文件种子）', error);
-      await openSource(TEST_PDF_URL, '测试.pdf');
+      isWelcomeDocument = true;
+      isNewDocument = false;
+      await openSource(TEST_PDF_URL, 'Welcome.pdf');
     }
     return true;
   })();
@@ -1736,6 +1811,10 @@ export const pdfApp = {
   get currentFilePath() {
     return currentFilePath;
   },
+  get isWelcomeDocument() {
+    return isWelcomeDocument;
+  },
+  createNewAnnotationDocument,
   /** UI 统一入口：打开 / 保存 / 另存为。平台差异在 adapters 内分流。 */
   openFileDialog: () => requestOpen({ kind: 'dialog' }),
   saveFile: () => saveCurrentDocument({ saveAs: false }),
