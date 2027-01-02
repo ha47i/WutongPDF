@@ -2898,9 +2898,29 @@ export function initUiBindings(app) {
       });
     });
 
-    // 擦除：半径 + 清除整页
+    // 擦除：模式 / 半径 + 清除整页
     const eraserBody = bodyOf(4);
-    bindRange(4, $('input[type=range]', eraserBody), 'radius', 0);
+    $$('.eraser-mode-seg button', eraserBody).forEach((button) => {
+      safeOn(button, 'click', () => {
+        app.annotator.updateToolSetting(
+          'eraser',
+          'mode',
+          button.dataset.eraserMode === 'area' ? 'area' : 'stroke'
+        );
+        syncPanelValues();
+      });
+    });
+    const eraserRange = $('input[type=range]', eraserBody);
+    safeOn(eraserRange, 'input', () => {
+      const mode = toolState().eraser?.mode === 'area' ? 'area' : 'stroke';
+      app.annotator.updateToolSetting(
+        'eraser',
+        mode === 'area' ? 'areaRadius' : 'radius',
+        Number(eraserRange.value)
+      );
+      const out = eraserRange.closest('.row')?.querySelector('.val');
+      if (out) out.textContent = Number(eraserRange.value).toFixed(0);
+    });
     const danger = $('.danger', eraserBody);
     if (danger) {
       const idleText = danger.textContent;
@@ -2935,6 +2955,8 @@ export function initUiBindings(app) {
         const tool = toggle.dataset.scopeTool;
         const key = toggle.dataset.scope;
         if ((tool !== 'select' && tool !== 'eraser') || !key) return;
+        if (toggle.disabled) return;
+        if (tool === 'eraser' && key === 'image' && toolState().eraser?.mode === 'area') return;
         const scope = app.annotator.getScope(tool);
         scope[key] = !scope[key];
         app.annotator.updateToolSetting(tool, 'scope', scope);
@@ -2979,13 +3001,22 @@ export function initUiBindings(app) {
       toolValues.select?.mode !== 'lasso',
       toolValues.select?.mode === 'lasso',
     ]);
+    const eraserAreaMode = toolValues.eraser?.mode === 'area';
+    setSeg(bodyOf(4)?.querySelector('.eraser-mode-seg'), [
+      !eraserAreaMode,
+      eraserAreaMode,
+    ]);
     for (const toggle of $$('.switch[data-scope-tool][data-scope]')) {
       const tool = toggle.dataset.scopeTool;
       const key = toggle.dataset.scope;
       const scope = app.annotator.getScope(tool);
-      const on = !!scope[key];
+      const blockedAreaImage =
+        tool === 'eraser' && key === 'image' && eraserAreaMode;
+      const on = blockedAreaImage ? false : !!scope[key];
       toggle.classList.toggle('on', on);
       toggle.setAttribute('aria-pressed', on ? 'true' : 'false');
+      toggle.disabled = blockedAreaImage;
+      toggle.setAttribute('aria-disabled', blockedAreaImage ? 'true' : 'false');
     }
 
     // 区间来自 config / annotator limits
@@ -2996,7 +3027,11 @@ export function initUiBindings(app) {
     const hiInputs = $$('input[type=range]', bodyOf(3));
     configureRange(hiInputs[0], hiWidthLimits, 1);
     configureRange(hiInputs[1], limits.opacity, 2);
-    configureRange($('input[type=range]', bodyOf(4)), limits.radius, 0);
+    configureRange(
+      $('input[type=range]', bodyOf(4)),
+      eraserAreaMode ? limits.areaRadius : limits.radius,
+      0
+    );
     // range 值
     const setRange = (input, value, digits) => {
       if (!input) return;
@@ -3008,7 +3043,17 @@ export function initUiBindings(app) {
     const hiRanges = $$('input[type=range]', bodyOf(3));
     setRange(hiRanges[0], toolValues.highlighter.width, 1);
     setRange(hiRanges[1], toolValues.highlighter.opacity, 2);
-    setRange($('input[type=range]', bodyOf(4)), toolValues.eraser.radius, 0);
+    setRange(
+      $('input[type=range]', bodyOf(4)),
+      eraserAreaMode ? toolValues.eraser.areaRadius : toolValues.eraser.radius,
+      0
+    );
+    const eraserHint = bodyOf(4)?.querySelector('.hint');
+    if (eraserHint) {
+      eraserHint.textContent = eraserAreaMode
+        ? '方形范围擦除：只擦除划过的面积，未滑到的笔迹保留（图片批注不受影响）'
+        : '按作用域擦除对应批注，不影响页面内容';
+    }
 
     // 颜色选中态
     swatchContainers.forEach((box) => {

@@ -42,8 +42,14 @@
     },
     "eraser": {
       "_comment": "橡皮擦默认设置",
+      "mode": "stroke",
+      "_mode": "擦除模式：stroke（笔画擦除）/ area（面积擦除）",
       "radius": 12,
-      "_radius": "擦除半径（CSS 像素），必须在 limits.radius 区间内"
+      "_radius": "笔画擦除半径（CSS 像素），必须在 limits.radius 区间内",
+      "areaRadius": 30,
+      "_areaRadius": "面积擦除半径（方形半边长，CSS 像素），默认 30，必须在 limits.areaRadius 区间内",
+      "areaCornerRadius": 4,
+      "_areaCornerRadius": "面积擦除方形光标的圆角半径（CSS 像素），0 为直角，必须在 limits.areaCornerRadius 区间内"
     },
     "hand": {
       "_comment": "非“手”工具时，多指操作的行为",
@@ -74,6 +80,18 @@
         "_comment": "橡皮擦半径范围",
         "min": 2,
         "max": 80,
+        "step": 1
+      },
+      "areaRadius": {
+        "_comment": "面积擦除方形半边长范围（CSS 像素）",
+        "min": 4,
+        "max": 80,
+        "step": 1
+      },
+      "areaCornerRadius": {
+        "_comment": "面积擦除方形光标圆角范围（CSS 像素）",
+        "min": 0,
+        "max": 20,
         "step": 1
       }
     }

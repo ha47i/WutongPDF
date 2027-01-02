@@ -26,6 +26,11 @@ import {
   computeStrokeBBox,
   drawInkStroke,
 } from '../src/js/core/annotate-tools.js';
+import {
+  clipPolylineOutsideRect,
+  splitStrokeByAreaRects,
+  subtractRectsFromPolyline,
+} from '../src/js/core/annotate-area-eraser.js';
 
 test('selection tools: 选择模式与矩形/画圈方式已注册', () => {
   assert.ok(TOOLS.includes('select'));
@@ -311,4 +316,66 @@ test('resize: 线宽按拖拽比例缩放，并吸附到现有粗细滑块的最
   assert.equal(scaledStrokeWidth(9, 'pen', 2, limits), 10);
   assert.equal(scaledStrokeWidth(1, 'pen', 0.01, limits), 0.5);
   assert.equal(scaledStrokeWidth(2, 'highlighter', 1.25, { min: 1, max: 40, step: 0.5 }), 2.5);
+});
+
+test('area eraser: 横穿方形的笔迹被截成两段，未命中的笔迹保持原样', () => {
+  const rect = { minX: -1, minY: -1, maxX: 1, maxY: 1 };
+  const line = [{ x: -5, y: 0 }, { x: 5, y: 0 }];
+  const result = clipPolylineOutsideRect(line, rect);
+  assert.equal(result.changed, true);
+  assert.equal(result.pieces.length, 2);
+  assert.deepEqual(result.pieces[0].points, [{ x: -5, y: 0 }, { x: -1, y: 0 }]);
+  assert.deepEqual(result.pieces[1].points, [{ x: 1, y: 0 }, { x: 5, y: 0 }]);
+  assert.equal(result.pieces[0].hasStart, true);
+  assert.equal(result.pieces[0].hasEnd, false);
+  assert.equal(result.pieces[1].hasStart, false);
+  assert.equal(result.pieces[1].hasEnd, true);
+
+  const untouched = clipPolylineOutsideRect(
+    [{ x: -5, y: 3 }, { x: 5, y: 3 }],
+    rect
+  );
+  assert.equal(untouched.changed, false);
+});
+
+test('area eraser: 连续两个方形命中后中间未擦除的段被保留', () => {
+  const rects = [
+    { minX: -2, minY: -1, maxX: -0.5, maxY: 1 },
+    { minX: 0.5, minY: -1, maxX: 2, maxY: 1 },
+  ];
+  const result = subtractRectsFromPolyline(
+    [{ x: -5, y: 0 }, { x: 5, y: 0 }],
+    rects
+  );
+  assert.equal(result.changed, true);
+  assert.equal(result.pieces.length, 3);
+  assert.deepEqual(result.pieces.map((piece) => piece.points), [
+    [{ x: -5, y: 0 }, { x: -2, y: 0 }],
+    [{ x: -0.5, y: 0 }, { x: 0.5, y: 0 }],
+    [{ x: 2, y: 0 }, { x: 5, y: 0 }],
+  ]);
+  assert.deepEqual(
+    result.pieces.map((piece) => [piece.hasStart, piece.hasEnd]),
+    [[true, false], [false, false], [false, true]]
+  );
+});
+
+test('area eraser: 线宽会扩大中心线的切除范围，箭头只保留在含尾点的段', () => {
+  const stroke = {
+    width: 10,
+    points: [{ x: -5, y: 0 }, { x: 5, y: 0 }],
+  };
+  const pieces = splitStrokeByAreaRects(stroke, [
+    { minX: -1, minY: -1, maxX: 1, maxY: 1 },
+  ]);
+  assert.equal(pieces.length, 2);
+  assert.equal(pieces[0].hasEnd, false);
+  assert.equal(pieces[1].hasEnd, true);
+  // 10 CSS px 线宽对应 PDF 半线宽 10/(96/72)/2=3.75，切点应略超出方形边界
+  assert.ok(pieces[0].points[1].x < -1);
+  assert.ok(pieces[1].points[0].x > 1);
+  assert.equal(
+    splitStrokeByAreaRects(stroke, [{ minX: -1, minY: 6, maxX: 1, maxY: 8 }]),
+    null
+  );
 });

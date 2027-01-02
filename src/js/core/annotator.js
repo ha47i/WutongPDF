@@ -35,6 +35,7 @@
 
 import {
   CSS_UNITS,
+  ERASER_MODES,
   MULTI_TOUCH_MODES,
   SELECTION_MODES,
   mergeLimits,
@@ -52,9 +53,11 @@ import {
   strokeHitDistance,
   strokeDashPattern,
 } from './annotate-tools.js';
+import { splitStrokeByAreaRects } from './annotate-area-eraser.js';
 import { PageEraserMap } from './annotate-eraser.js';
 import {
   AddStrokeCommand,
+  AddStrokesCommand,
   AddImagesCommand,
   CompositeCommand,
   CommandManager,
@@ -2000,14 +2003,22 @@ class AnnotationPage {
     this.drawActiveStrokeOn(this.#primaryActive, stroke);
   }
 
-  /** 在指定实时层上画橡皮擦光标圆环（多指同擦时每个手指一张实时层） */
-  drawEraserCursorOn(entry, cssX, cssY, radiusCss) {
+  /**
+   * 在指定实时层上画橡皮擦光标（多指同擦时每个手指一张实时层）。
+   * shape='circle' 为笔画擦除；shape='square' 为面积擦除的轻微圆角方形光标。
+   */
+  drawEraserCursorOn(entry, cssX, cssY, radiusCss, options = null) {
     if (this.#destroyed || !entry?.ctx || !this.#region) return;
     entry.strokeId = null;
     entry.drawnCount = 0;
     entry.dirty = null;
     const ctx = entry.ctx;
     const radius = Math.max(1, radiusCss);
+    const shape = options?.shape === 'square' ? 'square' : 'circle';
+    const cornerRadius =
+      shape === 'square'
+        ? clamp(Number(options?.cornerRadius) || 0, 0, radius)
+        : 0;
     // 只清「上一个光标位置 ∪ 新光标位置」，不再每次 pointermove 清空整张实时画布
     // （高倍率下实时画布可达数百万像素，整张 clear 是擦除掉帧的主要来源之一）。
     const pad = 2;
@@ -2017,12 +2028,33 @@ class AnnotationPage {
       this.#clearCanvas(ctx);
     }
     ctx.save();
-    // 实心半透明淡灰色圆（不再用空心圆环）
+    // 实心半透明淡灰色光标（圆形 / 轻微圆角方形）
     ctx.globalCompositeOperation = 'source-over';
     ctx.globalAlpha = 1;
     ctx.fillStyle = 'rgba(150, 153, 160, 0.35)';
     ctx.beginPath();
-    ctx.arc(cssX, cssY, radius, 0, Math.PI * 2);
+    if (shape === 'square') {
+      const left = cssX - radius;
+      const top = cssY - radius;
+      const right = cssX + radius;
+      const bottom = cssY + radius;
+      if (cornerRadius > 0.01) {
+        ctx.moveTo(left + cornerRadius, top);
+        ctx.lineTo(right - cornerRadius, top);
+        ctx.quadraticCurveTo(right, top, right, top + cornerRadius);
+        ctx.lineTo(right, bottom - cornerRadius);
+        ctx.quadraticCurveTo(right, bottom, right - cornerRadius, bottom);
+        ctx.lineTo(left + cornerRadius, bottom);
+        ctx.quadraticCurveTo(left, bottom, left, bottom - cornerRadius);
+        ctx.lineTo(left, top + cornerRadius);
+        ctx.quadraticCurveTo(left, top, left + cornerRadius, top);
+        ctx.closePath();
+      } else {
+        ctx.rect(left, top, radius * 2, radius * 2);
+      }
+    } else {
+      ctx.arc(cssX, cssY, radius, 0, Math.PI * 2);
+    }
     ctx.fill();
     ctx.restore();
     entry.painted = true;
@@ -2273,6 +2305,8 @@ export class Annotator {
         highlighterWidth: { ...merged.highlighterWidth },
         opacity: { ...merged.opacity },
         radius: { ...merged.radius },
+        areaRadius: { ...merged.areaRadius },
+        areaCornerRadius: { ...merged.areaCornerRadius },
       };
     }
     if (TOOLS.includes(input.defaultTool)) this.#tools.active = input.defaultTool;
@@ -2313,8 +2347,27 @@ export class Annotator {
     }
 
     const eraser = input.eraser;
-    if (eraser && typeof eraser === 'object' && Number.isFinite(Number(eraser.radius))) {
-      this.#tools.eraser.radius = clampBy('radius', eraser.radius, this.#tools.eraser.radius);
+    if (eraser && typeof eraser === 'object') {
+      if (ERASER_MODES.includes(eraser.mode)) {
+        this.#tools.eraser.mode = eraser.mode;
+      }
+      if (Number.isFinite(Number(eraser.radius))) {
+        this.#tools.eraser.radius = clampBy('radius', eraser.radius, this.#tools.eraser.radius);
+      }
+      if (Number.isFinite(Number(eraser.areaRadius))) {
+        this.#tools.eraser.areaRadius = clampBy(
+          'areaRadius',
+          eraser.areaRadius,
+          this.#tools.eraser.areaRadius
+        );
+      }
+      if (Number.isFinite(Number(eraser.areaCornerRadius))) {
+        this.#tools.eraser.areaCornerRadius = clampBy(
+          'areaCornerRadius',
+          eraser.areaCornerRadius,
+          this.#tools.eraser.areaCornerRadius
+        );
+      }
     }
 
     const select = input.select;
@@ -2375,6 +2428,8 @@ export class Annotator {
       highlighterWidth: { ...this.#limits.highlighterWidth },
       opacity: { ...this.#limits.opacity },
       radius: { ...this.#limits.radius },
+      areaRadius: { ...this.#limits.areaRadius },
+      areaCornerRadius: { ...this.#limits.areaCornerRadius },
     };
   }
 
@@ -2419,10 +2474,12 @@ export class Annotator {
         }
         break;
       case 'mode':
-        if (tool === 'select') {
-          if (SELECTION_MODES.includes(value)) settings.mode = value;
-        } else if (['free', 'line'].includes(value)) {
-          settings.mode = value;
+      if (tool === 'select') {
+        if (SELECTION_MODES.includes(value)) settings.mode = value;
+      } else if (tool === 'eraser') {
+        if (ERASER_MODES.includes(value)) settings.mode = value;
+      } else if (['free', 'line'].includes(value)) {
+        settings.mode = value;
         }
         break;
       case 'isArrow':
@@ -2450,6 +2507,26 @@ export class Annotator {
           this.#limits.radius.min,
           this.#limits.radius.max
         );
+        break;
+      case 'areaRadius':
+        if (tool === 'eraser') {
+          settings.areaRadius = clamp(
+            Number(value) || TOOL_DEFAULTS.eraser.areaRadius,
+            this.#limits.areaRadius.min,
+            this.#limits.areaRadius.max
+          );
+        }
+        break;
+      case 'areaCornerRadius':
+        if (tool === 'eraser') {
+          settings.areaCornerRadius = clamp(
+            Number.isFinite(Number(value))
+              ? Number(value)
+              : TOOL_DEFAULTS.eraser.areaCornerRadius,
+            this.#limits.areaCornerRadius.min,
+            this.#limits.areaCornerRadius.max
+          );
+        }
         break;
       case 'layerOrder':
         if (tool === 'highlighter') {
@@ -2818,7 +2895,7 @@ export class Annotator {
    */
   clearPage(pageNumber, scope = null) {
     const pageIndex = Math.max(0, Math.trunc(Number(pageNumber)) - 1);
-    const activeScope =
+    let activeScope =
       scope && typeof scope === 'object'
         ? {
             pen: scope.pen !== false,
@@ -2826,6 +2903,10 @@ export class Annotator {
             image: !!scope.image,
           }
         : this.getScope('eraser');
+    // 面积擦除模式不处理图片批注（界面也会禁用图片作用域开关）。
+    if (this.#tools.eraser.mode === 'area') {
+      activeScope = { ...activeScope, image: false };
+    }
     const list = this.#strokesByPage.get(pageIndex) || [];
     const imageList = this.#imagesByPage.get(pageIndex) || [];
     const strokeEntries = [];
@@ -3401,6 +3482,27 @@ export class Annotator {
     }
     this.#eraseBatch = null;
     if (!batch) return;
+    if (batch.mode === 'area') {
+      const pageIndex = batch.layer.pageIndex;
+      const list = this.#ensureList(pageIndex);
+      const pieces = list.filter((stroke) => batch.pieces.has(stroke));
+      if (pieces.length) {
+        for (let i = list.length - 1; i >= 0; i -= 1) {
+          if (batch.pieces.has(list[i])) list.splice(i, 1);
+        }
+        batch.layer.removeStrokesRendering(pieces, { immediate: true });
+      }
+      const entries = [...batch.originals.values()].sort((a, b) => a.index - b.index);
+      const restored = [];
+      for (const entry of entries) {
+        entry.stroke.pageIndex = pageIndex;
+        list.splice(Math.min(entry.index, list.length), 0, entry.stroke);
+        restored.push(entry.stroke);
+      }
+      if (restored.length) batch.layer.restoreStrokesRendering(restored, { immediate: true });
+      this.#notify();
+      return;
+    }
     if (batch.deleted.size > 0 || batch.images.size > 0) {
       const list = this.#ensureList(batch.layer.pageIndex);
       const entries = [...batch.deleted.values()].sort((a, b) => a.index - b.index);
@@ -3462,22 +3564,36 @@ export class Annotator {
   #beginErase(layer, event) {
     event.preventDefault();
     const rect = layer.surface.getBoundingClientRect();
+    const mode = this.#tools.eraser.mode === 'area' ? 'area' : 'stroke';
     // 多指同擦时共用同一个批次：所有手指删掉的笔画最后合成一条撤销命令
-    if (!this.#eraseBatch || this.#eraseBatch.layer !== layer) {
+    if (!this.#eraseBatch || this.#eraseBatch.layer !== layer || this.#eraseBatch.mode !== mode) {
       const list = this.#strokesByPage.get(layer.pageIndex) ?? [];
       const orderSnapshot = new Map();
       for (let i = 0; i < list.length; i++) orderSnapshot.set(list[i].id, i);
-      const imageList = this.#imagesByPage.get(layer.pageIndex) ?? [];
-      const imageOrderSnapshot = new Map();
-      for (let i = 0; i < imageList.length; i++) imageOrderSnapshot.set(imageList[i].id, i);
-      this.#eraseBatch = {
-        layer,
-        deleted: new Map(),
-        orderSnapshot,
-        images: new Map(),
-        imageOrderSnapshot,
-        active: 0,
-      };
+      if (mode === 'area') {
+        this.#eraseBatch = {
+          mode,
+          layer,
+          orderSnapshot,
+          originals: new Map(),
+          pieces: new Set(),
+          lineage: new Map(),
+          active: 0,
+        };
+      } else {
+        const imageList = this.#imagesByPage.get(layer.pageIndex) ?? [];
+        const imageOrderSnapshot = new Map();
+        for (let i = 0; i < imageList.length; i++) imageOrderSnapshot.set(imageList[i].id, i);
+        this.#eraseBatch = {
+          mode,
+          layer,
+          deleted: new Map(),
+          orderSnapshot,
+          images: new Map(),
+          imageOrderSnapshot,
+          active: 0,
+        };
+      }
     }
     this.#eraseBatch.active += 1;
     const session = {
@@ -3494,6 +3610,7 @@ export class Annotator {
   #eraseHits(session, cssX, cssY, radius) {
     const batch = this.#eraseBatch;
     if (!batch || batch.layer !== session.layer) return;
+    if (batch.mode !== 'stroke') return;
     const layer = session.layer;
     const scope = this.getScope('eraser');
     // 直接复用历史 AABB 索引做命中，不再构建/读取整页 ID 画布：
@@ -3552,16 +3669,89 @@ export class Annotator {
     // 拖动擦除过程中不刷新 UI（最后一根手指抬起、命令进栈时统一通知），减少每帧 DOM 写入
   }
 
+  /**
+   * 面积擦除单次落点：用方形范围切割命中的笔迹，笔迹被截成多段时拆成多笔。
+   * 只处理笔迹（普通笔/荧光笔受作用域控制）；面积模式不擦图片。
+   */
+  #eraseAreaAt(session, cssX, cssY, radiusCss) {
+    const batch = this.#eraseBatch;
+    if (!batch || batch.mode !== 'area' || batch.layer !== session.layer) return;
+    const layer = session.layer;
+    const radius = Math.max(1, Number(radiusCss) || 1);
+    const cssRect = {
+      x: cssX - radius,
+      y: cssY - radius,
+      width: radius * 2,
+      height: radius * 2,
+    };
+    const candidates = [...layer.strokesInCssRect(cssRect)];
+    if (!candidates.length) return;
+    const p1 = layer.cssToPdfPoint(cssRect.x, cssRect.y);
+    const p2 = layer.cssToPdfPoint(cssRect.x + cssRect.width, cssRect.y + cssRect.height);
+    if (!p1 || !p2) return;
+    const pdfRect = {
+      minX: Math.min(p1[0], p2[0]),
+      minY: Math.min(p1[1], p2[1]),
+      maxX: Math.max(p1[0], p2[0]),
+      maxY: Math.max(p1[1], p2[1]),
+    };
+    const scope = this.getScope('eraser');
+    const list = this.#strokesByPage.get(layer.pageIndex) ?? [];
+
+    for (const stroke of candidates) {
+      const included = stroke.tool === 'highlighter' ? scope.highlighter : scope.pen;
+      if (!included) continue;
+      const index = list.indexOf(stroke);
+      if (index < 0) continue;
+      const remaining = splitStrokeByAreaRects(stroke, [pdfRect]);
+      if (!remaining) continue;
+      const source = batch.lineage.get(stroke.id) || stroke;
+      if (!batch.originals.has(source.id)) {
+        batch.originals.set(source.id, {
+          stroke: source,
+          index: batch.orderSnapshot.get(source.id) ?? index,
+        });
+      }
+      batch.pieces.delete(stroke);
+      batch.lineage.delete(stroke.id);
+      const pieces = remaining.map((piece) => ({
+        ...stroke,
+        id: createStrokeId(),
+        pageIndex: layer.pageIndex,
+        points: piece.points,
+        isArrow: !!stroke.isArrow && piece.hasEnd,
+        zIndex: stroke.zIndex,
+      }));
+      for (const piece of pieces) {
+        batch.pieces.add(piece);
+        batch.lineage.set(piece.id, source);
+      }
+      list.splice(index, 1, ...pieces);
+      layer.removeStrokesRendering([stroke], { immediate: true });
+      if (pieces.length) layer.restoreStrokesRendering(pieces, { immediate: true });
+    }
+  }
+
   #eraseAt(session, clientX, clientY, rect) {
     const batch = this.#eraseBatch;
     if (!batch || batch.layer !== session.layer) return;
     const layer = session.layer;
     const [cssX, cssY] = layer.clientToCss(clientX, clientY, rect);
-    const radius = this.#tools.eraser.radius;
-    layer.drawEraserCursorOn(session.entry, cssX, cssY, radius);
+    const isArea = batch.mode === 'area';
+    const radius = isArea ? this.#tools.eraser.areaRadius : this.#tools.eraser.radius;
+    layer.drawEraserCursorOn(
+      session.entry,
+      cssX,
+      cssY,
+      radius,
+      isArea
+        ? { shape: 'square', cornerRadius: this.#tools.eraser.areaCornerRadius }
+        : null
+    );
     session.lastCssX = cssX;
     session.lastCssY = cssY;
-    this.#eraseHits(session, cssX, cssY, radius);
+    if (isArea) this.#eraseAreaAt(session, cssX, cssY, radius);
+    else this.#eraseHits(session, cssX, cssY, radius);
   }
 
   /** 橡皮擦移动：沿上一个点到当前点的路径插值命中，快速划过也不会漏擦 */
@@ -3569,8 +3759,9 @@ export class Annotator {
     const batch = this.#eraseBatch;
     if (!batch || batch.layer !== session.layer) return;
     const layer = session.layer;
-    const radius = this.#tools.eraser.radius;
-    const step = Math.max(2, radius * 0.75);
+    const isArea = batch.mode === 'area';
+    const radius = isArea ? this.#tools.eraser.areaRadius : this.#tools.eraser.radius;
+    const step = Math.max(isArea ? 4 : 2, radius * (isArea ? 0.5 : 0.75));
     let cursor = null;
     for (const sample of samples) {
       const [cssX, cssY] = layer.clientToCss(sample.clientX, sample.clientY, rect);
@@ -3580,13 +3771,26 @@ export class Annotator {
       const steps = Math.min(80, Math.max(1, Math.ceil(distance / step)));
       for (let i = 1; i <= steps; i++) {
         const t = i / steps;
-        this.#eraseHits(session, lastX + (cssX - lastX) * t, lastY + (cssY - lastY) * t, radius);
+        const x = lastX + (cssX - lastX) * t;
+        const y = lastY + (cssY - lastY) * t;
+        if (isArea) this.#eraseAreaAt(session, x, y, radius);
+        else this.#eraseHits(session, x, y, radius);
       }
       session.lastCssX = cssX;
       session.lastCssY = cssY;
       cursor = { x: cssX, y: cssY };
     }
-    if (cursor) layer.drawEraserCursorOn(session.entry, cursor.x, cursor.y, radius);
+    if (cursor) {
+      layer.drawEraserCursorOn(
+        session.entry,
+        cursor.x,
+        cursor.y,
+        radius,
+        isArea
+          ? { shape: 'square', cornerRadius: this.#tools.eraser.areaCornerRadius }
+          : null
+      );
+    }
   }
 
   #finishErase(session) {
@@ -3600,6 +3804,30 @@ export class Annotator {
     batch.active -= 1;
     if (batch.active > 0) return; // 还有手指在擦，命令等全部抬起再记
     this.#eraseBatch = null;
+    if (batch.mode === 'area') {
+      const pageIndex = batch.layer.pageIndex;
+      const commands = [];
+      if (batch.originals.size > 0) {
+        const entries = [...batch.originals.values()].sort((a, b) => a.index - b.index);
+        commands.push(new EraseStrokesCommand({ pageIndex, entries }));
+      }
+      const list = this.#strokesByPage.get(pageIndex) ?? [];
+      const added = list.filter((stroke) => batch.pieces.has(stroke));
+      if (added.length > 0) {
+        commands.push(new AddStrokesCommand({ pageIndex, strokes: added }));
+      }
+      if (commands.length > 0) {
+        this.#history.record(
+          commands.length === 1
+            ? commands[0]
+            : new CompositeCommand({ pageIndex, commands })
+        );
+        this.#contentRevision += 1;
+        this.#notify();
+      }
+      this.#endInteractionIfIdle();
+      return;
+    }
     if (batch.deleted.size > 0 || batch.images.size > 0) {
       const commands = [];
       if (batch.deleted.size > 0) {
@@ -3667,43 +3895,54 @@ export class Annotator {
 
   /**
    * 新内容默认追加到最顶层。荧光笔保留“叠放：下方”设置时，把新荧光笔放到
-   * 图片上方、普通笔迹下方（并高于已有下置荧光笔），但同样走统一的 zIndex。
+   * **全部图片上方、全部其他笔迹下方**；如果已有图片层级高于目标位置，
+   * 由 #lowerImagesBelowZ 在落笔提交时把图片整体降到新荧光笔下方。
    */
   #allocateZIndex(pageIndex, tool) {
     if (tool === 'highlighter' && this.#tools.highlighter.layerOrder === 'below') {
-      // “下方”= 图片上方、笔记（普通笔迹）下方。
-      // 先找图片的最高层与普通笔迹的最低层；已有“下置荧光笔”作为下界，
-      // 让新荧光笔位于图片/旧下置荧光笔之上、笔记之下。
       const strokes = this.#strokesByPage.get(pageIndex) || [];
       const images = this.#imagesByPage.get(pageIndex) || [];
       let maxImageZ = -Infinity;
       for (const image of images) {
         maxImageZ = Math.max(maxImageZ, this.#imageZ(image));
       }
-      let minPenZ = Infinity;
+      let minStrokeZ = Infinity;
       for (const stroke of strokes) {
-        if (stroke.tool === 'highlighter') continue;
-        minPenZ = Math.min(minPenZ, this.#strokeZ(stroke));
+        minStrokeZ = Math.min(minStrokeZ, this.#strokeZ(stroke));
       }
-      let lower = maxImageZ;
-      for (const stroke of strokes) {
-        if (stroke.tool !== 'highlighter') continue;
-        const z = this.#strokeZ(stroke);
-        if (z < minPenZ) lower = Math.max(lower, z);
-      }
-      if (Number.isFinite(minPenZ)) {
-        if (Number.isFinite(lower) && lower < minPenZ) {
-          const mid = lower + (minPenZ - lower) / 2;
-          if (mid > lower && mid < minPenZ) return mid;
-        }
-        // 图片被手动放到笔迹上方时无法同时满足两个条件，以“笔记下方”为准。
-        return minPenZ - 0.5;
-      }
-      if (Number.isFinite(lower)) return lower + 0.5;
-      // 页面没有任何笔迹与图片：新内容落到最上层。
+      if (Number.isFinite(minStrokeZ)) return minStrokeZ - 0.5;
+      if (Number.isFinite(maxImageZ)) return maxImageZ + 0.5;
+      return 0;
     }
     const max = this.#maxPageZ(pageIndex);
     return Number.isFinite(max) ? max + 1 : 0;
+  }
+
+  /**
+   * 把页面上的图片整体降到 limit 以下（保持图片之间原有顺序）。
+   * 只在新荧光笔“下方”模式需要保证高亮在图片之上时调用；返回 zIndex 修改列表，
+   * 由调用方作为一条历史命令记录，撤销时恢复。
+   */
+  #lowerImagesBelowZ(pageIndex, limit) {
+    const images = this.#imagesByPage.get(pageIndex) || [];
+    if (!images.length || !Number.isFinite(limit)) return [];
+    if (!images.some((image) => this.#imageZ(image) >= limit)) return [];
+    const sorted = images
+      .map((image, index) => ({ image, index, z: this.#imageZ(image) }))
+      .sort((a, b) => a.z - b.z || a.index - b.index);
+    const base = limit - 1;
+    const step = 1 / (sorted.length + 1);
+    const changes = [];
+    sorted.forEach((item, i) => {
+      const nextZ = base + step * (i + 1);
+      if (nextZ === item.z) return;
+      changes.push({
+        image: item.image,
+        before: { zIndex: item.z },
+        after: { zIndex: nextZ },
+      });
+    });
+    return changes;
   }
 
   #scheduleActiveDraw() {
@@ -3739,8 +3978,25 @@ export class Annotator {
     }
     const pageIndex = stroke.pageIndex;
     stroke.zIndex = this.#allocateZIndex(pageIndex, stroke.tool);
+    // 荧光笔“下方”需要压在图片之上：若图片当前层级更高，连图片一起降层，
+    // 作为同一条历史记录提交，撤销时图片层级原样恢复。
+    const imageChanges =
+      stroke.tool === 'highlighter' && this.#tools.highlighter.layerOrder === 'below'
+        ? this.#lowerImagesBelowZ(pageIndex, stroke.zIndex)
+        : [];
     const list = this.#ensureList(pageIndex);
-    this.#history.execute(new AddStrokeCommand({ pageIndex, stroke, index: list.length }));
+    const addCommand = new AddStrokeCommand({ pageIndex, stroke, index: list.length });
+    this.#history.execute(
+      imageChanges.length
+        ? new CompositeCommand({
+            pageIndex,
+            commands: [
+              addCommand,
+              new ModifyImagesCommand({ pageIndex, changes: imageChanges }),
+            ],
+          })
+        : addCommand
+    );
     this.#endInteractionIfIdle();
   }
   /* ---------------- UI 订阅 / 调试 ---------------- */

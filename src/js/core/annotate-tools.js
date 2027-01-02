@@ -28,6 +28,8 @@ export const STROKE_STYLES = ['solid', 'dashed', 'dashdot'];
 export const STROKE_MODES = ['free', 'line'];
 /** 选择方式 */
 export const SELECTION_MODES = ['rect', 'lasso'];
+/** 橡皮擦模式：笔画擦除 / 面积擦除 */
+export const ERASER_MODES = ['stroke', 'area'];
 
 export const SELECTION_MODE_LABELS = {
   rect: '矩形选择',
@@ -84,7 +86,14 @@ export const TOOL_DEFAULTS = {
     layerOrder: 'below', // 默认压在普通笔迹下面
   },
   // 作用域：只控制框选/擦除命中；选择模式下图片批注始终可以单击选中。
-  eraser: { radius: 12, scope: { pen: true, highlighter: true, image: false } },
+  eraser: {
+    mode: 'stroke',
+    radius: 12,
+    // 面积擦除方形半边长（CSS 像素）与光标的轻微圆角；两者都可在 config.json 调整
+    areaRadius: 30,
+    areaCornerRadius: 4,
+    scope: { pen: true, highlighter: true, image: false },
+  },
   select: { mode: 'rect', scope: { pen: true, highlighter: true, image: false } },
   image: {},
   // 手工具的设置：只描述“当前是笔/荧光笔/擦除时，多指怎么操作”
@@ -98,6 +107,8 @@ export const TOOL_LIMITS = {
   highlighterWidth: { min: 1, max: 40, step: 0.5 },
   opacity: { min: 0.1, max: 1, step: 0.05 },
   radius: { min: 2, max: 40, step: 1 },
+  areaRadius: { min: 4, max: 80, step: 1 },
+  areaCornerRadius: { min: 0, max: 20, step: 1 },
 };
 
 /** 合并外部区间配置（config.json），非法项回退默认；返回新对象 */
@@ -107,6 +118,8 @@ export function mergeLimits(input) {
     highlighterWidth: { ...TOOL_LIMITS.highlighterWidth },
     opacity: { ...TOOL_LIMITS.opacity },
     radius: { ...TOOL_LIMITS.radius },
+    areaRadius: { ...TOOL_LIMITS.areaRadius },
+    areaCornerRadius: { ...TOOL_LIMITS.areaCornerRadius },
   };
   if (!input || typeof input !== 'object') return result;
   for (const key of Object.keys(result)) {
