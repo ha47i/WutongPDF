@@ -358,6 +358,25 @@ body {
   display: block;
 }
 
+/* 图片批注：DOM 层在笔迹分块之上、透明指针接收层之下；所有位置/旋转由数据驱动。 */
+.annotation-images {
+  position: absolute;
+  inset: 0;
+  /* 笔迹历史分块为 1~3（荧光笔上层为 3），图片始终压在全部笔迹之上，与 PDF 导出顺序一致 */
+  z-index: 4;
+  overflow: visible;
+  pointer-events: none;
+}
+
+.annotation-image {
+  position: absolute;
+  display: block;
+  transform-origin: 50% 50%;
+  pointer-events: none;
+  user-select: none;
+  -webkit-user-drag: none;
+}
+
 /* 荧光笔层：不接收事件；z-index 由 JS 按“下方/上方”设置 */
 .annotation-highlighter {
   z-index: 1;
@@ -1411,4 +1430,25 @@ html[data-theme='dark'] .selection-handle {
   background: #1e293b;
   border-color: #60a5fa;
   color: #93c5fd;
+}
+
+/* 图片 Alt Text 输入：复用 .panel/.row 外观，仅补一个与主题兼容的文本框。 */
+.selection-alt-input {
+  box-sizing: border-box;
+  width: 100%;
+  min-height: 68px;
+  padding: 8px 10px;
+  border: 1px solid rgba(127, 127, 127, 0.3);
+  border-radius: 12px;
+  background: rgba(127, 127, 127, 0.1);
+  color: inherit;
+  font: inherit;
+  font-size: 12px;
+  line-height: 1.5;
+  resize: vertical;
+  outline: none;
+}
+
+.selection-alt-input:focus {
+  border-color: var(--accent);
 }

@@ -102,6 +102,80 @@ export class ModifyStrokesCommand {
   }
 }
 
+/* ---------------- 图片批注命令（与笔迹共用同一个 CommandManager） ---------------- */
+
+/** 批量新增图片批注；撤销按 id 移除，重做按原顺序插回。 */
+export class AddImagesCommand {
+  constructor({ pageIndex, images }) {
+    this.pageIndex = pageIndex;
+    this.images = images;
+  }
+
+  do(annotator) {
+    annotator.applyAddImages(this.pageIndex, this.images);
+  }
+
+  undo(annotator) {
+    annotator.applyRemoveImages(
+      this.pageIndex,
+      this.images.map((image) => image.id)
+    );
+  }
+}
+
+/** 删除图片批注；entries 保存原数组下标，撤销时原样插回。 */
+export class RemoveImagesCommand {
+  constructor({ pageIndex, entries }) {
+    this.pageIndex = pageIndex;
+    this.entries = entries;
+  }
+
+  do(annotator) {
+    annotator.applyRemoveImages(
+      this.pageIndex,
+      this.entries.map((entry) => entry.image.id)
+    );
+  }
+
+  undo(annotator) {
+    annotator.applyRestoreImages(this.pageIndex, this.entries);
+  }
+}
+
+/** 批量修改图片字段（rect/rotation/opacity/zIndex/altText/flip 等）。 */
+export class ModifyImagesCommand {
+  constructor({ pageIndex, changes }) {
+    this.pageIndex = pageIndex;
+    this.changes = changes;
+  }
+
+  do(annotator) {
+    annotator.applyImageSnapshots(this.pageIndex, this.changes, 'after');
+  }
+
+  undo(annotator) {
+    annotator.applyImageSnapshots(this.pageIndex, this.changes, 'before');
+  }
+}
+
+/** 把多个命令视为一步撤销/重做（混合选择移动/删除等场景）。 */
+export class CompositeCommand {
+  constructor({ pageIndex = null, commands = [] } = {}) {
+    this.pageIndex = pageIndex;
+    this.commands = commands.filter(Boolean);
+  }
+
+  do(annotator) {
+    for (const command of this.commands) command.do(annotator);
+  }
+
+  undo(annotator) {
+    for (let i = this.commands.length - 1; i >= 0; i -= 1) {
+      this.commands[i].undo(annotator);
+    }
+  }
+}
+
 export class CommandManager {
   #annotator;
   #undoStack = [];

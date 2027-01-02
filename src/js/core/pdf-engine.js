@@ -12,9 +12,16 @@ import * as pdfjsLib from '../../libs/pdfjs/legacy/build/pdf.mjs';
 
 // PDF.js 6.x 的 ESM 构建：worker 必须是 module worker，路径用 import.meta.url 解析成绝对地址
 const PDFJS_BUILD_URL = new URL('../../libs/pdfjs/legacy/build/', import.meta.url);
-pdfjsLib.GlobalWorkerOptions.workerSrc = new URL('pdf.worker.mjs', PDFJS_BUILD_URL).href;
+// 与入口页 import map 使用同一个版本号；Web 端缓存刷新时 worker 也同步刷新。
+const ASSET_QUERY = new URL(import.meta.url).search;
+const withAssetQuery = (url) => {
+  const next = new URL(url);
+  if (ASSET_QUERY) next.search = ASSET_QUERY;
+  return next.href;
+};
+pdfjsLib.GlobalWorkerOptions.workerSrc = withAssetQuery(new URL('pdf.worker.mjs', PDFJS_BUILD_URL));
 // 渲染 worker：把 PDF 光栅化挪到 worker 的 OffscreenCanvas，主线程不再被绘制阻塞
-pdfjsLib.GlobalWorkerOptions.rendererSrc = new URL('pdf.renderer.mjs', PDFJS_BUILD_URL).href;
+pdfjsLib.GlobalWorkerOptions.rendererSrc = withAssetQuery(new URL('pdf.renderer.mjs', PDFJS_BUILD_URL));
 
 // 整页 canvas 的像素面积上限（24M 像素 ≈ 96MB）。高倍缩放时若按满 DPR 渲染整页，
 // 600% 下会到数亿像素；超出这个上限后由「分块补丁」负责清晰度，整页位图只当底图。
@@ -37,6 +44,8 @@ export class PdfEngine {
   #pageCount = 0;
   /** @type {Array<{width:number,height:number}>} 索引 = 页码 - 1，scale=1 时的视口尺寸 */
   #pageSizes = [];
+  /** @type {Array<{width:number,height:number}>} 索引 = 原始 PDF 页 - 1，未叠加 /Rotate 的用户空间尺寸 */
+  #pageRawSizes = [];
 
   /**
    * 阶段八：虚拟页面模型（UI/渲染/批注全部以这里的下标为准）。
@@ -109,6 +118,22 @@ export class PdfEngine {
     if (!page) return { width: 0, height: 0 };
     const delta = ((rotationDelta % 360) + 360) % 360;
     if (delta % 180 === 90) return { width: page.heightPt, height: page.widthPt };
+    return { width: page.widthPt, height: page.heightPt };
+  }
+
+  /**
+   * 页面在 PDF user space 的未旋转尺寸（不叠加页面 /Rotate）。
+   * 图片批注的 rect 存在 user space，初始居中必须用这个尺寸；
+   * 否则 /Rotate 90/270 的页面会按显示尺寸居中，导致图片偏离页面中心。
+   */
+  getRawPageSize(pageNumber) {
+    const page = this.#pages[pageNumber - 1];
+    if (!page) return { width: 0, height: 0 };
+    if (page.type === 'blank') return { width: page.widthPt, height: page.heightPt };
+    const raw = Number.isInteger(page.originalIndex)
+      ? this.#pageRawSizes[page.originalIndex]
+      : null;
+    if (raw) return { width: raw.width, height: raw.height };
     return { width: page.widthPt, height: page.heightPt };
   }
 
@@ -191,6 +216,7 @@ export class PdfEngine {
     // 虚拟列表必须提前知道每一页的宽高。用 getViewport({scale:1}) 会自动处理 /Rotate。
     // 分批次读取，避免 950 页文档一次性创建大量 page proxy 造成内存抖动。
     const sizes = new Array(this.#pageCount);
+    const rawSizes = new Array(this.#pageCount);
     for (let start = 1; start <= this.#pageCount; start += PAGE_SIZE_BATCH) {
       const end = Math.min(start + PAGE_SIZE_BATCH - 1, this.#pageCount);
       await Promise.all(
@@ -199,10 +225,13 @@ export class PdfEngine {
           const page = await doc.getPage(pageNumber);
           const viewport = page.getViewport({ scale: 1 });
           sizes[pageNumber - 1] = { width: viewport.width, height: viewport.height };
+          const rawViewport = page.getViewport({ scale: 1, rotation: 0 });
+          rawSizes[pageNumber - 1] = { width: rawViewport.width, height: rawViewport.height };
         })
       );
     }
     this.#pageSizes = sizes;
+    this.#pageRawSizes = rawSizes;
     // 阶段八：建立虚拟页面模型（初始 1:1 映射，后续插入空白页只改这里）
     this.#pages = sizes.map((size, index) => ({
       id: `p-${index}`,
@@ -636,6 +665,7 @@ export class PdfEngine {
     this.#doc = null;
     this.#pageCount = 0;
     this.#pageSizes = [];
+    this.#pageRawSizes = [];
     this.#pages = [];
     this.#originalToVirtual.clear();
     this.#virtualToOriginal.clear();

@@ -656,6 +656,7 @@ async function exitAnnotateWithSilentSave() {
   }
 
   const strokeCount = annotator.strokeCount;
+  const imageCount = annotator.imageCount;
 
   const viewState = viewer.captureViewState();
   const docName = documentStore.name;
@@ -693,7 +694,9 @@ async function exitAnnotateWithSilentSave() {
     persistedContentRevision = annotator.contentRevision;
     persistedStructureRevision = structureRevision;
     if (!wasDirty) markContentClean(annotator.contentRevision, structureRevision);
-    setStatus(`批注已写入 PDF（${strokeCount} 条） · 共 ${viewer.pageCount} 页`);
+    setStatus(
+      `批注已写入 PDF（${strokeCount} 条笔迹、${imageCount} 张图片） · 共 ${viewer.pageCount} 页`
+    );
     return true;
   } catch (error) {
     console.error('[save] 静默保存失败', error);
@@ -701,7 +704,7 @@ async function exitAnnotateWithSilentSave() {
     if (previousSeed) documentStore.set(previousSeed, docName);
     setStatus(`保存失败：${error?.message || error}`);
     // 如果已经切到了浏览模式，尽量切回批注模式（保留现场笔迹）
-    if (!modeController.isAnnotating && annotator.strokeCount > 0) {
+    if (!modeController.isAnnotating && (annotator.strokeCount > 0 || annotator.imageCount > 0)) {
       try {
         await modeController.enter();
       } catch (restoreError) {
@@ -800,6 +803,7 @@ async function saveCurrentDocument({ saveAs = false, fullScreen = false } = {}) 
   const seedRef = documentStore.bytes;
   const exportDocName = documentStore.name;
   const strokeCount = annotations.reduce((sum, page) => sum + page.strokes.length, 0);
+  const imageCount = annotations.reduce((sum, page) => sum + (page.images?.length || 0), 0);
   const filename = exportFileName(exportDocName);
 
   const overwriting = platform.isTauri && !!currentFilePath && !saveAs;
@@ -819,7 +823,9 @@ async function saveCurrentDocument({ saveAs = false, fullScreen = false } = {}) 
   } else {
     showExportToast(
       toastTitle,
-      strokeCount > 0 ? `准备写入 ${strokeCount} 条批注…` : '准备当前文档…'
+      strokeCount > 0 || imageCount > 0
+        ? `准备写入 ${strokeCount} 条笔迹${imageCount ? `、${imageCount} 张图片` : ''}…`
+        : '准备当前文档…'
     );
   }
 

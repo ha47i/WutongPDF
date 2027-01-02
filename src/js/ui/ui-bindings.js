@@ -5,6 +5,10 @@
  */
 
 import { getLanguageOptions, getLocale, setLanguage } from '../core/i18n.js';
+import {
+  createImageAnnotationFromFile,
+  isSupportedImageFile,
+} from '../core/image-source-adapter.js';
 
 const $ = (selector, root = document) => root.querySelector(selector);
 const $$ = (selector, root = document) => [...root.querySelectorAll(selector)];
@@ -72,6 +76,8 @@ export function initUiBindings(app) {
     moreBtn: $('#moreBtn'),
     moreItems: $$('#moreMenu .more-item'),
     bottomActs: $$('.bottom > .dock.side .act'),
+    btnInsertImage: $('#btnInsertImage'),
+    imageInput: $('#imageInput'),
   };
 
   const state = {
@@ -2622,6 +2628,63 @@ export function initUiBindings(app) {
       else if (index === 2) clickLegacy('insert-blank-btn');
       else if (index === 3) clickLegacy('delete-page-btn');
     });
+  });
+
+  /* ---------------- 图片批注：选择/上传本地图片 ---------------- */
+  async function insertImageFiles(fileList) {
+    const files = [...(fileList || [])];
+    if (!files.length) return;
+    if (!app.mode?.isAnnotating) {
+      showToast('请先进入批注模式');
+      return;
+    }
+    const pageNumber = app.viewer.currentPage || 1;
+    const pageIndex = Math.max(0, pageNumber - 1);
+    // 图片 rect 存 PDF user space：初始尺寸/居中必须用未叠加 /Rotate 的原始页面尺寸。
+    const size = app.engine.getRawPageSize?.(pageNumber) || app.engine.getPageSize(pageNumber, 0);
+    const added = [];
+    const failures = [];
+    for (const file of files) {
+      if (!isSupportedImageFile(file)) {
+        failures.push(`${file?.name || '未命名文件'}：不支持的图片格式`);
+        continue;
+      }
+      try {
+        const annotation = await createImageAnnotationFromFile(file, {
+          pageIndex,
+          pageWidth: size.width,
+          pageHeight: size.height,
+        });
+        added.push(app.annotator.addImageAnnotation(annotation));
+      } catch (error) {
+        console.error('[image] 添加图片批注失败', error);
+        failures.push(`${file?.name || '图片'}：${error?.message || error}`);
+      }
+    }
+    if (added.length) {
+      if (app.annotator.activeTool !== 'select') app.annotator.setTool('select');
+      app.annotator.selectImage(added[added.length - 1].id);
+      showToast(`已添加 ${added.length} 张图片批注（可拖动、缩放、旋转）`, 2600);
+    }
+    if (failures.length) {
+      showToast(
+        `图片添加失败：${failures[0]}${failures.length > 1 ? ` 等 ${failures.length} 个` : ''}`,
+        3600
+      );
+    }
+  }
+
+  safeOn(ui.btnInsertImage, 'click', () => {
+    if (!app.mode?.isAnnotating) {
+      showToast('请先进入批注模式');
+      return;
+    }
+    ui.imageInput?.click();
+  });
+  safeOn(ui.imageInput, 'change', () => {
+    const files = [...(ui.imageInput.files || [])];
+    ui.imageInput.value = '';
+    void insertImageFiles(files);
   });
 
   /* ---------------- 设置面板控制 ---------------- */

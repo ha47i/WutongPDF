@@ -17,9 +17,13 @@ import {
   invalidateStrokeBBox,
 } from './annotate-tools.js';
 import {
+  AddImagesCommand,
   AddStrokesCommand,
+  CompositeCommand,
   EraseStrokesCommand,
+  ModifyImagesCommand,
   ModifyStrokesCommand,
+  RemoveImagesCommand,
 } from './annotate-history.js';
 import {
   appendPathPoint,
@@ -28,6 +32,21 @@ import {
   strokeHitsPolygon,
   strokeHitsRect,
 } from './annotate-selection-geometry.js';
+import {
+  applyImageSnapshot,
+  captureImageSnapshot,
+  createImageId,
+  imageAnnotationContainsPoint,
+  imageAnnotationCssFrame,
+  imageAnnotationHitsRegion,
+  imageFrameAabb,
+  imageFrameCorners,
+  imageFrameToPdf,
+  imageFrameHitsPolygon,
+  imageFrameHitsRect,
+  mapImageFrameThroughSelection,
+  sameImageSnapshot,
+} from './image-annotation.js';
 
 const SELECTION_PAD_CSS = 2;
 const HALO_EXTRA_CSS = 4;
@@ -153,14 +172,17 @@ const MENU_ITEMS = [
   { action: 'resize-ratio', label: '定比缩放', title: '拖拽四角等比例缩放' },
   { action: 'resize-free', label: '自由缩放', title: '拖拽四角或四边中点自由缩放' },
   { action: 'rotate', label: '旋转', title: '拖动右下角调整点旋转' },
-  { action: 'clone', label: '克隆', title: '复制选中笔画并向右下方偏移' },
+  { action: 'clone', label: '克隆', title: '复制选中批注并向右下方偏移' },
   { action: 'toggle-dash', label: '虚/实线', title: '切换选中笔迹的线型' },
   { action: 'color', label: '颜色', title: '分别调整选中笔迹与荧光笔的颜色' },
   { action: 'width', label: '粗细', title: '分别调整选中笔迹与荧光笔的粗细' },
-  { action: 'opacity', label: '透明度', title: '调整选中荧光笔的透明度' },
+  { action: 'opacity', label: '透明度', title: '调整选中荧光笔或图片的透明度' },
+  { action: 'image-up', label: '上移', title: '将选中图片上移一层' },
+  { action: 'image-down', label: '下移', title: '将选中图片下移一层' },
+  { action: 'alt-text', label: '替换文字', title: '编辑选中图片的 Alt Text / 替换文字' },
   { action: 'mirror-horizontal', label: '水平镜像', title: '以选区中心水平镜像' },
   { action: 'mirror-vertical', label: '垂直镜像', title: '以选区中心垂直镜像' },
-  { action: 'delete', label: '删除', title: '删除选中笔画', danger: true },
+  { action: 'delete', label: '删除', title: '删除选中批注', danger: true },
   { action: 'hide-menu', label: '隐藏菜单', title: '收起选区操作菜单' },
 ];
 
@@ -168,6 +190,8 @@ export class AnnotateSelection {
   #annotator;
   /** @type {Set<object>} 选中的笔画对象；始终保持页面中的叠放顺序 */
   #selected = new Set();
+  /** @type {Set<object>} 选中的图片批注 */
+  #selectedImages = new Set();
   /** 当前选区的定向外接框 {cx,cy,width,height,rotation}；旋转提交后保持方向直到重新选区 */
   #frame = null;
   #menuVisible = false;
@@ -208,7 +232,7 @@ export class AnnotateSelection {
   /* ---------------- 只读状态 ---------------- */
 
   get count() {
-    return this.#selected.size;
+    return this.#selected.size + this.#selectedImages.size;
   }
 
   get pageIndex() {
@@ -227,6 +251,21 @@ export class AnnotateSelection {
     return [...this.#selected];
   }
 
+  get selectedImages() {
+    return [...this.#selectedImages];
+  }
+
+  hasImageId(imageId) {
+    for (const image of this.#selectedImages) {
+      if (image.id === imageId) return true;
+    }
+    return false;
+  }
+
+  #hasSelection() {
+    return this.#selected.size > 0 || this.#selectedImages.size > 0;
+  }
+
   getSelectionState() {
     const layer = this.#resolveLayer(false);
     const frame = layer ? this.#getSelectionFrame() : null;
@@ -234,13 +273,17 @@ export class AnnotateSelection {
     const counts = { pen: 0, highlighter: 0 };
     for (const stroke of this.#selected) counts[stroke.tool === 'highlighter' ? 'highlighter' : 'pen'] += 1;
     return {
-      count: this.#selected.size,
+      count: this.#selected.size + this.#selectedImages.size,
       pen: counts.pen,
       highlighter: counts.highlighter,
+      images: this.#selectedImages.size,
       pageIndex: this.#pageIndex,
       transformMode: this.#transformMode,
       rect: rect ? { ...rect } : null,
-      ids: [...this.#selected].map((stroke) => stroke.id),
+      ids: [
+        ...[...this.#selected].map((stroke) => stroke.id),
+        ...[...this.#selectedImages].map((image) => image.id),
+      ],
       activeGesture: this.hasActiveGesture,
     };
   }
@@ -261,6 +304,7 @@ export class AnnotateSelection {
     this.#cancelStylePreview();
     this.#closeStylePopover();
     this.#selected.clear();
+    this.#selectedImages.clear();
     this.#frame = null;
     this.#pageIndex = -1;
     this.#layer = null;
@@ -299,6 +343,7 @@ export class AnnotateSelection {
           immediate: gesture.strokes.length <= IMMEDIATE_HIDE_LIMIT,
         });
       }
+      gesture.layer?.syncImages?.();
       this.#resetBoxTransform(gesture.originalFrame);
       if (this.#root) {
         this.#root.classList.remove('is-marquee', 'is-dragging');
@@ -314,7 +359,11 @@ export class AnnotateSelection {
   }
 
   handleBeforeViewChange(pageIndex) {
-    if (this.#pageIndex === pageIndex) this.cancelPendingInteraction();
+    if (this.#pageIndex !== pageIndex) return;
+    this.cancelPendingInteraction();
+    // 图片的旋转来自数据模型，视图变化后重新按最新 viewport 计算选框即可；
+    // 不能让旧 CSS 坐标里的 #frame 残留，否则缩放后选框与图片错位。
+    if (this.#selectedImages.size) this.#frame = null;
   }
 
   handleLayerDetached(pageIndex) {
@@ -334,13 +383,13 @@ export class AnnotateSelection {
 
   handleViewChanged(pageIndex) {
     if (this.#pageIndex !== pageIndex) return;
-    if (!this.#selected.size) return;
+    if (!this.#hasSelection()) return;
     this.#refreshVisual();
   }
 
   /** Annotator 在内容/历史变化后调用：剔除已经不存在于页面的笔画 */
   syncAfterContentChange() {
-    if (this.#internal || this.#destroyed || !this.#selected.size) return;
+    if (this.#internal || this.#destroyed || !this.#hasSelection()) return;
     if (this.#gesture) this.cancelGesture();
     if (this.#stylePreview) this.#cancelStylePreview();
     const list = this.#annotator.getStrokes(this.#pageIndex);
@@ -352,8 +401,17 @@ export class AnnotateSelection {
         removed = true;
       }
     }
-    if (!this.#selected.size) {
+    const imageList = this.#annotator.getImages(this.#pageIndex);
+    const aliveImages = new Set(imageList.map((image) => image.id));
+    for (const image of [...this.#selectedImages]) {
+      if (image.pageIndex !== this.#pageIndex || !aliveImages.has(image.id)) {
+        this.#selectedImages.delete(image);
+        removed = true;
+      }
+    }
+    if (!this.#hasSelection()) {
       this.#selected.clear();
+      this.#selectedImages.clear();
       this.#frame = null;
       this.#pageIndex = -1;
       this.#layer = null;
@@ -383,7 +441,7 @@ export class AnnotateSelection {
     const rect = layer.surface.getBoundingClientRect();
     const [cssX, cssY] = layer.clientToCss(event.clientX, event.clientY, rect);
     this.#layer = layer;
-    if (this.#selected.size && this.#pageIndex === layer.pageIndex) {
+    if (this.#hasSelection() && this.#pageIndex === layer.pageIndex) {
       const frame = this.#getSelectionFrame();
       if (frame) {
         const handle = this.#hitTestHandle(cssX, cssY, frame);
@@ -558,30 +616,37 @@ export class AnnotateSelection {
         region = { kind: 'rect', rect, bbox: rect };
       }
     }
-    if (!region) {
-      this.#clearSelectionOnly();
-      this.#syncInteractionBusy();
-      return;
-    }
     const layer = gesture.layer;
-    const candidates = layer.strokesInCssRect(region.bbox);
-    if (!candidates.size) {
-      this.#clearSelectionOnly();
-      this.#syncInteractionBusy();
-      return;
-    }
-    const list = layer.strokes;
     const selected = new Set();
-    for (const stroke of list) {
-      if (!candidates.has(stroke)) continue;
-      if (this.#strokeHitsSelection(layer, stroke, region)) selected.add(stroke);
+    const selectedImages = new Set();
+    if (!region) {
+      // 单击图片（没有拉出选区框）直接选中这张图片；多张重叠时取 zIndex 最高的。
+      const images = layer.images || [];
+      let top = null;
+      for (const image of images) {
+        if (!imageAnnotationContainsPoint(image, layer, endX, endY)) continue;
+        if (!top || (Number(image.zIndex) || 0) >= (Number(top.zIndex) || 0)) top = image;
+      }
+      if (top) selectedImages.add(top);
+    } else {
+      const candidates = layer.strokesInCssRect(region.bbox);
+      if (candidates.size) {
+        for (const stroke of layer.strokes) {
+          if (!candidates.has(stroke)) continue;
+          if (this.#strokeHitsSelection(layer, stroke, region)) selected.add(stroke);
+        }
+      }
+      for (const image of layer.images || []) {
+        if (imageAnnotationHitsRegion(image, layer, region)) selectedImages.add(image);
+      }
     }
-    if (!selected.size) {
+    if (!selected.size && !selectedImages.size) {
       this.#clearSelectionOnly();
       this.#syncInteractionBusy();
       return;
     }
     this.#selected = selected;
+    this.#selectedImages = selectedImages;
     this.#frame = null;
     this.#pageIndex = layer.pageIndex;
     this.#layer = layer;
@@ -620,6 +685,7 @@ export class AnnotateSelection {
 
   #clearSelectionOnly() {
     this.#selected.clear();
+    this.#selectedImages.clear();
     this.#frame = null;
     this.#pageIndex = -1;
     this.#layer = null;
@@ -636,6 +702,14 @@ export class AnnotateSelection {
     for (let i = 0; i < list.length; i++) order.set(list[i].id, i);
     this.#selected = new Set(
       [...this.#selected].sort((a, b) => (order.get(a.id) ?? 0) - (order.get(b.id) ?? 0))
+    );
+    const imageOrder = new Map();
+    const images = this.#annotator.getImages(this.#pageIndex);
+    for (let i = 0; i < images.length; i += 1) imageOrder.set(images[i].id, i);
+    this.#selectedImages = new Set(
+      [...this.#selectedImages].sort(
+        (a, b) => (imageOrder.get(a.id) ?? 0) - (imageOrder.get(b.id) ?? 0)
+      )
     );
   }
 
@@ -701,16 +775,26 @@ export class AnnotateSelection {
   /** 点击选框后拖动超过阈值：把“点击/拖动”手势升级为移动选区 */
   #promoteBoxPressToMove(press) {
     const strokes = [...this.#selected];
-    if (!strokes.length) return;
+    const images = [...this.#selectedImages];
+    if (!strokes.length && !images.length) return;
     const layer = press.layer;
     const snapshots = new Map(strokes.map((stroke) => [stroke.id, captureStrokeSnapshot(stroke)]));
-    layer.removeStrokesRendering(strokes, { immediate: strokes.length <= IMMEDIATE_HIDE_LIMIT });
+    const imageSnapshots = new Map(images.map((image) => [image.id, captureImageSnapshot(image)]));
+    const imageFrames = new Map(
+      images.map((image) => [image.id, imageAnnotationCssFrame(image, layer)])
+    );
+    if (strokes.length) {
+      layer.removeStrokesRendering(strokes, { immediate: strokes.length <= IMMEDIATE_HIDE_LIMIT });
+    }
     Object.assign(press, {
       kind: 'transform',
       mode: 'move',
       handle: 'move',
       strokes,
       snapshots,
+      images,
+      imageSnapshots,
+      imageFrames,
       preview: null,
       startAngle: 0,
     });
@@ -722,12 +806,19 @@ export class AnnotateSelection {
 
   #beginTransform(layer, event, cssX, cssY, frame, handle) {
     const strokes = [...this.#selected];
-    if (!strokes.length) return;
+    const images = [...this.#selectedImages];
+    if (!strokes.length && !images.length) return;
     this.#closeStylePopover({ commit: true });
     const startLocal = this.#toFrameLocal(cssX, cssY, frame);
     const snapshots = new Map(strokes.map((stroke) => [stroke.id, captureStrokeSnapshot(stroke)]));
+    const imageSnapshots = new Map(images.map((image) => [image.id, captureImageSnapshot(image)]));
+    const imageFrames = new Map(
+      images.map((image) => [image.id, imageAnnotationCssFrame(image, layer)])
+    );
     // 临时从历史分块/索引里隐藏原笔画；覆盖层继续显示它们，拖动时只改覆盖层的 CSS 变换
-    layer.removeStrokesRendering(strokes, { immediate: strokes.length <= IMMEDIATE_HIDE_LIMIT });
+    if (strokes.length) {
+      layer.removeStrokesRendering(strokes, { immediate: strokes.length <= IMMEDIATE_HIDE_LIMIT });
+    }
     const mode = handle === 'move' ? 'move' : handle === 'rotate' ? 'rotate' : this.#transformMode;
     this.#gesture = {
       kind: 'transform',
@@ -737,6 +828,9 @@ export class AnnotateSelection {
       pointerId: event.pointerId,
       strokes,
       snapshots,
+      images,
+      imageSnapshots,
+      imageFrames,
       originalFrame: { ...frame },
       startX: cssX,
       startY: cssY,
@@ -847,6 +941,7 @@ export class AnnotateSelection {
       const preview = this.#computeTransformPreview(gesture, gesture.currentX, gesture.currentY);
       gesture.preview = preview;
       this.#applyPreviewToBox(preview, gesture.originalFrame);
+      this.#applyPreviewToImages(gesture, preview);
     });
   }
 
@@ -871,6 +966,17 @@ export class AnnotateSelection {
     const absTy = target.cy - (b * bcx + d * bcy);
     box.style.transformOrigin = '0 0';
     box.style.transform = `matrix(${a}, ${b}, ${c}, ${d}, ${absTx - baseOriginX}, ${absTy - baseOriginY})`;
+  }
+
+  #applyPreviewToImages(gesture, preview) {
+    if (!gesture.images?.length) return;
+    const layer = gesture.layer;
+    for (const image of gesture.images) {
+      const base = gesture.imageFrames?.get(image.id);
+      if (!base) continue;
+      const targetFrame = mapImageFrameThroughSelection(base, gesture.originalFrame, preview);
+      layer.previewImageFrame?.(image, targetFrame);
+    }
   }
 
   #resetBoxTransform(frame) {
@@ -911,9 +1017,12 @@ export class AnnotateSelection {
     }
     if (this.#root) this.#root.classList.remove('is-dragging');
     if (!changed) {
-      gesture.layer.restoreStrokesRendering(gesture.strokes, {
-        immediate: gesture.strokes.length <= IMMEDIATE_HIDE_LIMIT,
-      });
+      if (gesture.strokes.length) {
+        gesture.layer.restoreStrokesRendering(gesture.strokes, {
+          immediate: gesture.strokes.length <= IMMEDIATE_HIDE_LIMIT,
+        });
+      }
+      gesture.layer.syncImages?.();
       this.#resetBoxTransform(original);
       this.#refreshVisual();
       this.#syncInteractionBusy();
@@ -944,10 +1053,23 @@ export class AnnotateSelection {
       }
       changes.push({ stroke, before, after });
     }
-    if (!changes.length) {
-      layer.restoreStrokesRendering(gesture.strokes, {
-        immediate: gesture.strokes.length <= IMMEDIATE_HIDE_LIMIT,
-      });
+    const imageChanges = [];
+    for (const image of gesture.images || []) {
+      const before = gesture.imageSnapshots?.get(image.id);
+      const base = gesture.imageFrames?.get(image.id);
+      if (!before || !base) continue;
+      const targetFrame = mapImageFrameThroughSelection(base, original, preview);
+      const afterPdf = imageFrameToPdf(targetFrame, layer);
+      const after = { ...before, rect: afterPdf.rect, rotation: afterPdf.rotation };
+      if (!sameImageSnapshot(before, after)) imageChanges.push({ image, before, after });
+    }
+    if (!changes.length && !imageChanges.length) {
+      if (gesture.strokes.length) {
+        layer.restoreStrokesRendering(gesture.strokes, {
+          immediate: gesture.strokes.length <= IMMEDIATE_HIDE_LIMIT,
+        });
+      }
+      layer.syncImages?.();
       this.#resetBoxTransform(original);
       this.#refreshVisual();
       this.#syncInteractionBusy();
@@ -955,7 +1077,12 @@ export class AnnotateSelection {
     }
     this.#internal = true;
     try {
-      this.#annotator.commitHiddenSelectionChanges(this.#pageIndex, changes, gesture.strokes);
+      this.#annotator.commitHiddenSelectionChanges(
+        this.#pageIndex,
+        changes,
+        gesture.strokes,
+        imageChanges
+      );
     } finally {
       this.#internal = false;
     }
@@ -992,29 +1119,34 @@ export class AnnotateSelection {
   /* ---------------- 样式预览与提交 ---------------- */
 
   #getGroupTargets(group) {
+    if (group === 'image') return [...this.#selectedImages];
     return [...this.#selected].filter((stroke) =>
       group === 'highlighter' ? stroke.tool === 'highlighter' : stroke.tool !== 'highlighter'
     );
   }
 
-  /** 透明度调整仅限荧光笔，范围继续由 config.json 的 opacity 区间控制 */
-  #getOpacityLimits() {
+  /** 荧光笔透明度沿用 config；图片透明度固定 0~1、步长 0.05。 */
+  #getOpacityLimits(group = 'highlighter') {
+    if (group === 'image') return { min: 0, max: 1, step: 0.05 };
     return this.#annotator.getLimits().opacity;
   }
 
   #normalizeStyleValue(group, prop, value) {
+    if (prop === 'altText') return value == null ? '' : String(value).slice(0, 2000);
     if (prop === 'color') {
+      if (group === 'image') return null;
       return typeof value === 'string' && /^#[0-9a-f]{6}$/i.test(value) ? value : null;
     }
     const numeric = Number(value);
     if (!Number.isFinite(numeric)) return null;
     if (prop === 'width') {
+      if (group === 'image') return null;
       const limits = this.#annotator.getWidthLimits(group);
       return clamp(numeric, limits.min, limits.max);
     }
     if (prop === 'opacity') {
-      if (group !== 'highlighter') return null;
-      const limits = this.#getOpacityLimits();
+      if (group !== 'highlighter' && group !== 'image') return null;
+      const limits = this.#getOpacityLimits(group);
       return clamp(numeric, limits.min, limits.max);
     }
     return null;
@@ -1031,6 +1163,7 @@ export class AnnotateSelection {
         this.#commitStylePreview();
       } else {
         this.#stylePreview.value = value;
+        if (group === 'image') this.#applyImageStylePreview(prop, value);
         this.#syncStylePopoverValues();
         this.#redrawSelectionOverlay();
         return;
@@ -1038,6 +1171,17 @@ export class AnnotateSelection {
     }
     const layer = this.#resolveLayer();
     if (!layer) return;
+    if (group === 'image') {
+      const beforeById = new Map(
+        targets.map((image) => [image.id, captureImageSnapshot(image)])
+      );
+      this.#stylePreview = { group, prop, value, beforeById };
+      this.#applyImageStylePreview(prop, value);
+      this.#syncInteractionBusy();
+      this.#syncStylePopoverValues();
+      this.#redrawSelectionOverlay();
+      return;
+    }
     const hidden = [...this.#selected];
     const beforeById = new Map(targets.map((stroke) => [stroke.id, captureStrokeSnapshot(stroke)]));
     layer.removeStrokesRendering(hidden, { immediate: hidden.length <= IMMEDIATE_HIDE_LIMIT });
@@ -1053,6 +1197,29 @@ export class AnnotateSelection {
     this.#stylePreview = null;
     this.#syncInteractionBusy();
     const layer = this.#resolveLayer(false) || this.#layer;
+    if (preview.group === 'image') {
+      const changes = [];
+      for (const image of this.#selectedImages) {
+        const before = preview.beforeById.get(image.id);
+        if (!before) continue;
+        const after = { ...before, [preview.prop]: preview.value };
+        if (!sameImageSnapshot(before, after)) changes.push({ image, before, after });
+      }
+      if (!changes.length) {
+        layer?.syncImages?.();
+        this.#redrawSelectionOverlay();
+        return;
+      }
+      this.#internal = true;
+      try {
+        this.#annotator.commitImageChanges(this.#pageIndex, changes);
+      } finally {
+        this.#internal = false;
+      }
+      this.#tightenSelectionFrame();
+      this.#refreshVisual();
+      return;
+    }
     const changes = [];
     for (const stroke of preview.hidden) {
       const before = preview.beforeById.get(stroke.id);
@@ -1086,12 +1253,26 @@ export class AnnotateSelection {
     this.#stylePreview = null;
     this.#syncInteractionBusy();
     const layer = this.#resolveLayer(false) || this.#layer;
+    if (preview.group === 'image') {
+      layer?.syncImages?.();
+      this.#redrawSelectionOverlay();
+      return;
+    }
     if (layer?.ready) {
       layer.restoreStrokesRendering(preview.hidden, {
         immediate: preview.hidden.length <= IMMEDIATE_HIDE_LIMIT,
       });
     }
     this.#redrawSelectionOverlay();
+  }
+
+  #applyImageStylePreview(prop, value) {
+    const layer = this.#layer || this.#resolveLayer(false);
+    if (!layer) return;
+    for (const image of this.#selectedImages) {
+      if (prop === 'opacity') layer.previewImageOpacity?.(image, value);
+      else if (prop === 'altText') layer.previewImageAltText?.(image, value);
+    }
   }
 
   #handleStyleInput(group, prop, rawValue, commit) {
@@ -1117,12 +1298,17 @@ export class AnnotateSelection {
   /* ---------------- 菜单动作 ---------------- */
 
   #handleMenuAction(action) {
-    if (!this.#selected.size) return;
+    if (!this.#hasSelection()) return;
     if (action === 'hide-menu') {
       this.#hideMenu();
       return;
     }
-    const styleActions = { color: 'color', width: 'width', opacity: 'opacity' };
+    const styleActions = {
+      color: 'color',
+      width: 'width',
+      opacity: 'opacity',
+      'alt-text': 'alt',
+    };
     if (styleActions[action]) {
       this.#hideMenu();
       this.#openStylePopover(styleActions[action]);
@@ -1131,6 +1317,10 @@ export class AnnotateSelection {
     this.#hideMenu();
     this.#closeStylePopover({ commit: true });
     if (this.#gesture) this.cancelGesture();
+    if (action === 'image-up' || action === 'image-down') {
+      this.#changeImageLayer(action === 'image-up' ? 1 : -1);
+      return;
+    }
     if (action === 'resize-ratio' || action === 'resize-free' || action === 'rotate') {
       this.#transformMode = this.#transformMode === action ? null : action;
       this.#refreshVisual();
@@ -1159,6 +1349,7 @@ export class AnnotateSelection {
     const frame = this.#getSelectionFrame();
     if (!frame) return;
     const strokes = [...this.#selected];
+    const images = [...this.#selectedImages];
     const offsetCss = 16;
     const target = { ...frame, cx: frame.cx + offsetCss, cy: frame.cy + offsetCss };
     const preview = { kind: 'move', dx: offsetCss, dy: offsetCss, sx: 1, sy: 1, target };
@@ -1167,7 +1358,33 @@ export class AnnotateSelection {
       id: createStrokeId(),
       points: this.#transformPdfPoints(stroke.points, layer, preview, frame),
     }));
-    const command = new AddStrokesCommand({ pageIndex: this.#pageIndex, strokes: clones });
+    const maxZ = this.#annotator
+      .getImages(this.#pageIndex)
+      .reduce((max, image) => Math.max(max, Number(image.zIndex) || 0), -1);
+    const imageClones = images.map((image, index) => {
+      const baseFrame = imageAnnotationCssFrame(image, layer);
+      const mapped = imageFrameToPdf(
+        { ...baseFrame, cx: baseFrame.cx + offsetCss, cy: baseFrame.cy + offsetCss },
+        layer
+      );
+      return {
+        ...image,
+        id: createImageId(),
+        pageIndex: this.#pageIndex,
+        imageData: { ...image.imageData },
+        meta: { ...(image.meta || {}) },
+        rect: mapped.rect,
+        rotation: mapped.rotation,
+        zIndex: maxZ + 1 + index,
+      };
+    });
+    const commands = [];
+    if (clones.length) commands.push(new AddStrokesCommand({ pageIndex: this.#pageIndex, strokes: clones }));
+    if (imageClones.length) {
+      commands.push(new AddImagesCommand({ pageIndex: this.#pageIndex, images: imageClones }));
+    }
+    if (!commands.length) return;
+    const command = commands.length === 1 ? commands[0] : new CompositeCommand({ pageIndex: this.#pageIndex, commands });
     this.#internal = true;
     try {
       this.#annotator.history.execute(command);
@@ -1175,6 +1392,7 @@ export class AnnotateSelection {
       this.#internal = false;
     }
     this.#selected = new Set(clones);
+    this.#selectedImages = new Set(imageClones);
     this.#frame = { ...target };
     this.#transformMode = null;
     this.#sortSelectedByPageOrder();
@@ -1217,12 +1435,23 @@ export class AnnotateSelection {
       const index = indexById.get(stroke.id);
       if (Number.isInteger(index)) entries.push({ stroke, index });
     }
-    if (!entries.length) {
+    const imageList = this.#annotator.getImages(this.#pageIndex);
+    const imageEntries = [];
+    const imageIndexById = new Map(imageList.map((image, index) => [image.id, index]));
+    for (const image of this.#selectedImages) {
+      const index = imageIndexById.get(image.id);
+      if (Number.isInteger(index)) imageEntries.push({ image, index });
+    }
+    if (!entries.length && !imageEntries.length) {
       this.#clearSelectionOnly();
       return;
     }
-    const command = new EraseStrokesCommand({ pageIndex: this.#pageIndex, entries });
+    const commands = [];
+    if (entries.length) commands.push(new EraseStrokesCommand({ pageIndex: this.#pageIndex, entries }));
+    if (imageEntries.length) commands.push(new RemoveImagesCommand({ pageIndex: this.#pageIndex, entries: imageEntries }));
+    const command = commands.length === 1 ? commands[0] : new CompositeCommand({ pageIndex: this.#pageIndex, commands });
     this.#selected.clear();
+    this.#selectedImages.clear();
     this.#frame = null;
     this.#pageIndex = -1;
     this.#layer = null;
@@ -1269,17 +1498,117 @@ export class AnnotateSelection {
       };
       if (!sameSnapshot(before, after)) changes.push({ stroke, before, after });
     }
-    if (!changes.length) return;
+    const imageChanges = [];
+    for (const image of this.#selectedImages) {
+      const before = captureImageSnapshot(image);
+      const baseFrame = imageAnnotationCssFrame(image, layer);
+      const dx = baseFrame.cx - frame.cx;
+      const dy = baseFrame.cy - frame.cy;
+      let localX = cos * dx + sin * dy;
+      let localY = -sin * dx + cos * dy;
+      if (axis === 'horizontal') localX = -localX;
+      else localY = -localY;
+      const nextCx = frame.cx + cos * localX - sin * localY;
+      const nextCy = frame.cy + sin * localX + cos * localY;
+      // 镜像后的旋转方向相对选区轴反转；同时切换图片自身的翻转位。
+      const nextRotation = 2 * (frame.rotation || 0) - baseFrame.rotation;
+      const mapped = imageFrameToPdf(
+        { cx: nextCx, cy: nextCy, width: baseFrame.width, height: baseFrame.height, rotation: nextRotation },
+        layer
+      );
+      const after = {
+        ...before,
+        rect: mapped.rect,
+        rotation: mapped.rotation,
+        flipX: axis === 'horizontal' ? !before.flipX : before.flipX,
+        flipY: axis === 'vertical' ? !before.flipY : before.flipY,
+      };
+      if (!sameImageSnapshot(before, after)) imageChanges.push({ image, before, after });
+    }
+    if (!changes.length && !imageChanges.length) return;
+    const commands = [];
+    if (changes.length) commands.push(new ModifyStrokesCommand({ pageIndex: this.#pageIndex, changes }));
+    if (imageChanges.length) commands.push(new ModifyImagesCommand({ pageIndex: this.#pageIndex, changes: imageChanges }));
     this.#internal = true;
     try {
       this.#annotator.history.execute(
-        new ModifyStrokesCommand({ pageIndex: this.#pageIndex, changes })
+        commands.length === 1 ? commands[0] : new CompositeCommand({ pageIndex: this.#pageIndex, commands })
       );
     } finally {
       this.#internal = false;
     }
     this.#tightenSelectionFrame();
     this.#refreshVisual();
+  }
+
+  /** 调整选中图片的叠放顺序；只重排图片之间，不影响笔迹层。 */
+  #changeImageLayer(direction) {
+    const images = this.#annotator.getImages(this.#pageIndex);
+    if (!images.length || !this.#selectedImages.size) return;
+    const selectedIds = new Set([...this.#selectedImages].map((image) => image.id));
+    const beforeById = new Map(
+      images.map((image) => [image.id, captureImageSnapshot(image, ['zIndex'])])
+    );
+    // 以当前实际叠放顺序为基准，让选中项整体与相邻的未选中项交换一步。
+    // 直接改 zIndex 数值在“1 与 0 相差 1”时无法越过同值项，这里用稳定顺序交换更可靠。
+    const order = images
+      .map((image, index) => ({ image, index }))
+      .sort((a, b) => (Number(a.image.zIndex) || 0) - (Number(b.image.zIndex) || 0) || a.index - b.index)
+      .map((item) => item.image);
+    if (direction > 0) {
+      for (let i = order.length - 2; i >= 0; i -= 1) {
+        if (selectedIds.has(order[i].id) && !selectedIds.has(order[i + 1].id)) {
+          [order[i], order[i + 1]] = [order[i + 1], order[i]];
+        }
+      }
+    } else {
+      for (let i = 1; i < order.length; i += 1) {
+        if (selectedIds.has(order[i].id) && !selectedIds.has(order[i - 1].id)) {
+          [order[i], order[i - 1]] = [order[i - 1], order[i]];
+        }
+      }
+    }
+    const changes = [];
+    order.forEach((image, rank) => {
+      const before = beforeById.get(image.id);
+      const after = { ...before, zIndex: rank };
+      if (!sameImageSnapshot(before, after)) changes.push({ image, before, after });
+    });
+    if (!changes.length) return;
+    this.#internal = true;
+    try {
+      this.#annotator.history.execute(
+        new ModifyImagesCommand({ pageIndex: this.#pageIndex, changes })
+      );
+    } finally {
+      this.#internal = false;
+    }
+    this.#sortSelectedByPageOrder();
+    this.#refreshVisual();
+  }
+
+  /** 供上传/调试接口从外部直接选中图片（例如上传完成后自动选中）。 */
+  selectImages(ids, pageIndex = null) {
+    if (!Array.isArray(ids) || !ids.length) return false;
+    const foundPage = Number.isInteger(pageIndex) ? pageIndex : this.#pageIndex;
+    const images = this.#annotator.getImages(foundPage);
+    const wanted = new Set(ids);
+    const selected = new Set(images.filter((image) => wanted.has(image.id)));
+    if (!selected.size) return false;
+    this.cancelGesture();
+    this.#cancelStylePreview();
+    this.#closeStylePopover({ commit: true });
+    this.#selected.clear();
+    this.#selectedImages = selected;
+    this.#frame = null;
+    this.#pageIndex = foundPage;
+    this.#layer = this.#annotator.getLayerForPage(foundPage);
+    this.#transformMode = null;
+    this.#hideMenu();
+    this.#sortSelectedByPageOrder();
+    this.#refreshVisual();
+    this.#syncInteractionBusy();
+    return true;
   }
 
   /* ---------------- 覆盖层 / 描边 / 外接框 ---------------- */
@@ -1329,7 +1658,7 @@ export class AnnotateSelection {
 
   #refreshVisual() {
     if (this.#destroyed) return;
-    if (!this.#selected.size) {
+    if (!this.#hasSelection()) {
       if (this.#root) this.#root.classList.add('is-empty');
       this.#hideMenu();
       return;
@@ -1353,13 +1682,34 @@ export class AnnotateSelection {
   #getSelectionFrame() {
     if (this.#frame) return this.#frame;
     const layer = this.#layer || this.#annotator.getLayerForPage(this.#pageIndex);
-    if (!layer?.ready || !this.#selected.size) return null;
+    if (!layer?.ready || !this.#hasSelection()) return null;
+    const imageFrames = [...this.#selectedImages].map((image) =>
+      imageAnnotationCssFrame(image, layer)
+    );
+    if (!this.#selected.size && imageFrames.length === 1) {
+      const imageFrame = imageFrames[0];
+      this.#frame = {
+        cx: imageFrame.cx,
+        cy: imageFrame.cy,
+        width: imageFrame.width + SELECTION_PAD_CSS * 2,
+        height: imageFrame.height + SELECTION_PAD_CSS * 2,
+        rotation: imageFrame.rotation || 0,
+      };
+      return this.#frame;
+    }
     let minX = Infinity;
     let minY = Infinity;
     let maxX = -Infinity;
     let maxY = -Infinity;
     for (const stroke of this.#selected) {
       const box = layer.pdfBoxToCssRect(computeStrokeBBox(stroke), 0);
+      if (box.x < minX) minX = box.x;
+      if (box.y < minY) minY = box.y;
+      if (box.x + box.width > maxX) maxX = box.x + box.width;
+      if (box.y + box.height > maxY) maxY = box.y + box.height;
+    }
+    for (const imageFrame of imageFrames) {
+      const box = imageFrameAabb(imageFrame);
       if (box.x < minX) minX = box.x;
       if (box.y < minY) minY = box.y;
       if (box.x + box.width > maxX) maxX = box.x + box.width;
@@ -1389,7 +1739,7 @@ export class AnnotateSelection {
    * 位置、缩放、样式变化后都调用它；rotation 保持不变，因此旋转后的选框不会跳回横平竖直。
    */
   #tightenSelectionFrame() {
-    if (!this.#frame || !this.#selected.size) return;
+    if (!this.#frame || !this.#hasSelection()) return;
     const layer = this.#layer || this.#annotator.getLayerForPage(this.#pageIndex);
     if (!layer?.ready) return;
     const frame = this.#frame;
@@ -1410,6 +1760,18 @@ export class AnnotateSelection {
       ]) {
         const dx = px - frame.cx;
         const dy = py - frame.cy;
+        const localX = cos * dx + sin * dy;
+        const localY = -sin * dx + cos * dy;
+        if (localX < minX) minX = localX;
+        if (localY < minY) minY = localY;
+        if (localX > maxX) maxX = localX;
+        if (localY > maxY) maxY = localY;
+      }
+    }
+    for (const image of this.#selectedImages) {
+      for (const point of imageFrameCorners(imageAnnotationCssFrame(image, layer))) {
+        const dx = point.x - frame.cx;
+        const dy = point.y - frame.cy;
         const localX = cos * dx + sin * dy;
         const localY = -sin * dx + cos * dy;
         if (localX < minX) minX = localX;
@@ -1459,6 +1821,7 @@ export class AnnotateSelection {
   #previewStrokeFor(stroke) {
     const preview = this.#stylePreview;
     if (!preview) return stroke;
+    if (preview.group === 'image') return stroke;
     const isHighlighter = stroke.tool === 'highlighter';
     if ((preview.group === 'highlighter') !== isHighlighter) return stroke;
     return { ...stroke, [preview.prop]: preview.value };
@@ -1509,7 +1872,9 @@ export class AnnotateSelection {
     ctx.restore();
     // 拖动变换或拖滑块预览时，真实笔画已从历史分块临时隐藏；
     // 此时覆盖层需要把笔画本体也画出来，让预览完整可见。
-    const previewing = this.#gesture?.kind === 'transform' || !!this.#stylePreview;
+    const previewing =
+      this.#gesture?.kind === 'transform' ||
+      (!!this.#stylePreview && this.#stylePreview.group !== 'image');
     if (previewing) {
       for (const stroke of strokes) {
         // 预览层是透明离屏画布：用 source-over + 原始透明度绘制，
@@ -1518,19 +1883,20 @@ export class AnnotateSelection {
         ctx.globalAlpha = clamp(Number(stroke.opacity ?? 1), 0.05, 1);
         drawInkStroke(ctx, stroke, { toCss, zoom, plain: true });
         ctx.restore();
+        }
       }
     }
-  }
 
   #updateMenuState() {
     if (!this.#menu) return;
-    const hasSelection = this.#selected.size > 0;
+    const hasSelection = this.#hasSelection();
     if (!hasSelection) {
       this.#hideMenu();
       return;
     }
     const penCount = this.#getGroupTargets('pen').length;
     const highlighterCount = this.#getGroupTargets('highlighter').length;
+    const imageCount = this.#selectedImages.size;
     for (const button of this.#menu.querySelectorAll('.m-item')) {
       const action = button.dataset.action;
       const active =
@@ -1541,7 +1907,13 @@ export class AnnotateSelection {
       button.setAttribute('aria-pressed', active ? 'true' : 'false');
       button.classList.toggle('pressed', active);
       if (action === 'toggle-dash') button.disabled = penCount === 0;
-      if (action === 'opacity') button.disabled = highlighterCount === 0;
+      if (action === 'color' || action === 'width') {
+        button.disabled = penCount + highlighterCount === 0;
+      }
+      if (action === 'opacity') button.disabled = highlighterCount === 0 && imageCount === 0;
+      if (action === 'alt-text' || action === 'image-up' || action === 'image-down') {
+        button.disabled = imageCount === 0;
+      }
     }
     this.#syncStylePopoverAvailability();
   }
@@ -1552,14 +1924,14 @@ export class AnnotateSelection {
   }
 
   #showMenu() {
-    if (!this.#selected.size) return;
+    if (!this.#hasSelection()) return;
     this.#menuVisible = true;
     this.#layoutMenu();
   }
 
   #layoutMenu() {
     if (!this.#menu) return;
-    if (!this.#menuVisible || !this.#selected.size || !this.#box || !this.#layer || this.#gesture) {
+    if (!this.#menuVisible || !this.#hasSelection() || !this.#box || !this.#layer || this.#gesture) {
       this.#menu.classList.remove('open');
       return;
     }
@@ -1648,7 +2020,7 @@ export class AnnotateSelection {
     if (this.#layoutRaf) return;
     this.#layoutRaf = requestAnimationFrame(() => {
       this.#layoutRaf = 0;
-      if (!this.#selected.size || this.#gesture) return;
+      if (!this.#hasSelection() || this.#gesture) return;
       this.#layoutMenu();
       this.#layoutStylePanel();
     });
@@ -1710,7 +2082,7 @@ export class AnnotateSelection {
     popover.addEventListener('click', (event) => event.stopPropagation());
     popover.addEventListener('input', (event) => {
       const target = event.target;
-      if (!(target instanceof HTMLInputElement)) return;
+      if (!(target instanceof HTMLInputElement || target instanceof HTMLTextAreaElement)) return;
       const group = target.dataset.group;
       const prop = target.dataset.prop;
       if (!group || !prop) return;
@@ -1718,7 +2090,7 @@ export class AnnotateSelection {
     });
     popover.addEventListener('change', (event) => {
       const target = event.target;
-      if (!(target instanceof HTMLInputElement)) return;
+      if (!(target instanceof HTMLInputElement || target instanceof HTMLTextAreaElement)) return;
       const group = target.dataset.group;
       const prop = target.dataset.prop;
       if (!group || !prop) return;
@@ -1734,8 +2106,8 @@ export class AnnotateSelection {
     const popover = this.#popover;
     if (!popover) return;
     const prop = this.#popoverTarget;
-    const labels = { color: '更改颜色', width: '更改粗细', opacity: '更改透明度' };
-    const group = prop === 'opacity' ? 'highlighter' : this.#popoverGroup;
+    const labels = { color: '更改颜色', width: '更改粗细', opacity: '更改透明度', alt: '替换文字' };
+    const group = prop === 'alt' ? 'image' : this.#popoverGroup;
     this.#popoverGroup = group;
     popover.dataset.target = prop;
 
@@ -1755,6 +2127,50 @@ export class AnnotateSelection {
 
     const body = document.createElement('div');
     body.className = 'p-body show';
+    if (prop === 'alt') {
+      const targets = this.#getGroupTargets('image');
+      const row = document.createElement('label');
+      row.className = 'row';
+      row.style.alignItems = 'flex-start';
+      const label = document.createElement('span');
+      label.className = 'lbl';
+      label.style.paddingTop = '7px';
+      label.textContent = 'Alt';
+      const wrap = document.createElement('div');
+      wrap.style.flex = '1';
+      wrap.style.minWidth = '0';
+      const area = document.createElement('textarea');
+      area.className = 'selection-alt-input';
+      area.dataset.group = 'image';
+      area.dataset.prop = 'altText';
+      area.rows = 3;
+      area.maxLength = 2000;
+      area.placeholder = '填写图片替换文字（Alt Text）';
+      area.setAttribute('aria-label', '图片替换文字（Alt Text）');
+      area.value = targets[0]?.altText || '';
+      area.addEventListener('input', () => {
+        this.#handleStyleInput('image', 'altText', area.value, false);
+      });
+      area.addEventListener('change', () => {
+        this.#handleStyleInput('image', 'altText', area.value, true);
+      });
+      const hint = document.createElement('p');
+      hint.className = 'hint';
+      hint.textContent = '用于无障碍与导出元数据，最多 2000 字；Ctrl/⌘ + Enter 应用。';
+      area.addEventListener('keydown', (event) => {
+        if (event.key === 'Enter' && (event.ctrlKey || event.metaKey)) {
+          event.preventDefault();
+          area.blur();
+        }
+      });
+      wrap.append(area, hint);
+      row.append(label, wrap);
+      body.appendChild(row);
+      popover.replaceChildren(head, body);
+      this.#syncStylePopoverValues();
+      this.#layoutStylePanel();
+      return;
+    }
     const tabsRow = document.createElement('div');
     tabsRow.className = 'row';
     tabsRow.style.marginTop = '0';
@@ -1765,12 +2181,16 @@ export class AnnotateSelection {
     const indicator = document.createElement('div');
     indicator.className = 'seg-ind';
     seg.appendChild(indicator);
-    for (const tabGroup of ['pen', 'highlighter']) {
+    const tabGroups =
+      prop === 'opacity' && this.#selectedImages.size
+        ? ['pen', 'highlighter', 'image']
+        : ['pen', 'highlighter'];
+    for (const tabGroup of tabGroups) {
       const targets = this.#getGroupTargets(tabGroup);
       const tab = document.createElement('button');
       tab.type = 'button';
       tab.dataset.tabGroup = tabGroup;
-      tab.textContent = `${tabGroup === 'pen' ? '笔迹' : '荧光笔'} ${targets.length}`;
+      tab.textContent = `${tabGroup === 'pen' ? '笔迹' : tabGroup === 'image' ? '图片' : '荧光笔'} ${targets.length}`;
       tab.classList.toggle('on', tabGroup === group);
       tab.setAttribute('role', 'tab');
       tab.setAttribute('aria-selected', tabGroup === group ? 'true' : 'false');
@@ -1795,7 +2215,12 @@ export class AnnotateSelection {
     if (!targets.length) {
       const hint = document.createElement('p');
       hint.className = 'hint';
-      hint.textContent = group === 'pen' ? '当前选区没有普通笔迹' : '当前选区没有荧光笔';
+      hint.textContent =
+        group === 'pen'
+          ? '当前选区没有普通笔迹'
+          : group === 'image'
+            ? '当前选区没有图片'
+            : '当前选区没有荧光笔';
       body.appendChild(hint);
     } else if (prop === 'color') {
       const row = document.createElement('div');
@@ -1849,7 +2274,9 @@ export class AnnotateSelection {
       input.dataset.group = group;
       input.dataset.prop = prop;
       const limits =
-        prop === 'width' ? this.#annotator.getWidthLimits(group) : this.#getOpacityLimits();
+        prop === 'width'
+          ? this.#annotator.getWidthLimits(group)
+          : this.#getOpacityLimits(group);
       input.min = String(limits.min);
       input.max = String(limits.max);
       input.step = String(limits.step);
@@ -1874,7 +2301,13 @@ export class AnnotateSelection {
     return (
       preview?.value ??
       targets[0][prop] ??
-      (prop === 'opacity' ? 0.4 : prop === 'color' ? '#111111' : 2)
+      (prop === 'opacity'
+        ? 0.4
+        : prop === 'color'
+          ? '#111111'
+          : prop === 'altText'
+            ? ''
+            : 2)
     );
   }
 
@@ -1914,8 +2347,14 @@ export class AnnotateSelection {
     if (!popover) return;
     const penCount = this.#getGroupTargets('pen').length;
     const highlighterCount = this.#getGroupTargets('highlighter').length;
-    if (prop === 'opacity') {
-      this.#popoverGroup = 'highlighter';
+    const imageCount = this.#selectedImages.size;
+    if (prop === 'alt') {
+      this.#popoverGroup = 'image';
+    } else if (prop === 'opacity') {
+      if (this.#popoverGroup === 'image' && imageCount) this.#popoverGroup = 'image';
+      else if (highlighterCount) this.#popoverGroup = 'highlighter';
+      else if (imageCount) this.#popoverGroup = 'image';
+      else this.#popoverGroup = 'highlighter';
     } else if (this.#popoverGroup === 'highlighter' && highlighterCount) {
       this.#popoverGroup = 'highlighter';
     } else if (penCount) {
@@ -1980,12 +2419,19 @@ export class AnnotateSelection {
         candidate.top + height <= safeBottom
     );
     if (!chosen) {
-      const side =
-        rect.right + gap + width <= window.innerWidth - margin
-          ? candidates[0]
-          : rect.left - gap - width >= margin
-            ? candidates[1]
-            : candidates[2];
+      // 四周都放不下时不能在屏幕底部“兜底”：按可用空间比例选择最宽敞的一侧，
+      // 优先停在选框旁边（右侧 / 左侧 / 上方 / 下方），允许紧贴视口边缘少量重叠。
+      const rightSpace = window.innerWidth - margin - (rect.right + gap);
+      const leftSpace = rect.left - gap - margin;
+      const topSpace = rect.top - gap - margin;
+      const bottomSpace = safeBottom - (rect.bottom + gap);
+      const options = [
+        { index: 0, score: rightSpace / width },
+        { index: 1, score: leftSpace / width },
+        { index: 2, score: bottomSpace / height },
+        { index: 3, score: topSpace / height },
+      ].sort((a, b) => b.score - a.score);
+      const side = candidates[options[0].index];
       chosen = { left: side.left, top: side.top };
     }
     panel.style.transform = 'none';
@@ -1998,10 +2444,12 @@ export class AnnotateSelection {
   #syncStylePopoverAvailability() {
     const popover = this.#popover;
     if (!popover) return;
-    for (const group of ['pen', 'highlighter']) {
+    for (const group of ['pen', 'highlighter', 'image']) {
       const targets = this.#getGroupTargets(group);
       const tab = popover.querySelector(`[data-tab-group="${group}"]`);
-      if (tab) tab.textContent = `${group === 'pen' ? '笔迹' : '荧光笔'} ${targets.length}`;
+      if (tab) {
+        tab.textContent = `${group === 'pen' ? '笔迹' : group === 'image' ? '图片' : '荧光笔'} ${targets.length}`;
+      }
     }
     this.#layoutStyleSegment();
   }
@@ -2011,9 +2459,14 @@ export class AnnotateSelection {
     if (!popover) return;
     const group = this.#popoverGroup;
     const prop = this.#popoverTarget;
+    const valueProp = prop === 'alt' ? 'altText' : prop;
     const targets = this.#getGroupTargets(group);
     if (!targets.length) return;
-    const value = this.#currentStyleValue(group, prop);
+    const value = this.#currentStyleValue(group, valueProp);
+    const textarea = popover.querySelector(`textarea[data-group="${group}"]`);
+    if (textarea && document.activeElement !== textarea) {
+      textarea.value = String(value ?? '');
+    }
     for (const input of popover.querySelectorAll(`input[data-group="${group}"]`)) {
       if (document.activeElement !== input) input.value = String(value);
     }
@@ -2058,7 +2511,7 @@ export class AnnotateSelection {
   };
 
   #onViewportChange = () => {
-    if (!this.#selected.size) return;
+    if (!this.#hasSelection()) return;
     this.#scheduleMenuLayout();
   };
 
@@ -2087,14 +2540,14 @@ export class AnnotateSelection {
         this.#closeStylePopover({ commit: false });
         return;
       }
-      if (this.#selected.size) {
+      if (this.#hasSelection()) {
         event.preventDefault();
         this.#clearSelectionOnly();
       }
       return;
     }
     if (event.key === 'Delete' || event.key === 'Backspace') {
-      if (this.#selected.size && !this.#gesture) {
+      if (this.#hasSelection() && !this.#gesture) {
         event.preventDefault();
         this.#closeStylePopover({ commit: true });
         this.#deleteSelection();
@@ -2114,9 +2567,11 @@ export class AnnotateSelection {
     const layer = this.#annotator.getLayerForPage(pageIndex);
     if (!layer?.ready) return;
     const list = layer.strokes;
-    if (!list.length) return;
+    const images = layer.images || [];
+    if (!list.length && !images.length) return;
     this.#closeStylePopover({ commit: true });
     this.#selected = new Set(list);
+    this.#selectedImages = new Set(images);
     this.#frame = null;
     this.#pageIndex = pageIndex;
     this.#layer = layer;

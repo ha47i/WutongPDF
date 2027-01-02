@@ -55,14 +55,30 @@ import {
 import { PageEraserMap } from './annotate-eraser.js';
 import {
   AddStrokeCommand,
+  AddImagesCommand,
+  CompositeCommand,
   CommandManager,
   EraseStrokesCommand,
+  ModifyImagesCommand,
   ModifyStrokesCommand,
+  RemoveImagesCommand,
 } from './annotate-history.js';
 import {
   AnnotateSelection,
   applyStrokeSnapshot,
 } from './annotate-selection.js';
+import {
+  IMAGE_ID_PREFIX,
+  IMAGE_SOURCE_TYPES,
+  applyAltTextHook,
+  applyImageSnapshot,
+  createImageAnnotation,
+  deserializeAnnotations,
+  imageAnnotationCssFrame,
+  imageDataToDataUrl,
+  normalizeDegrees,
+  serializeAnnotations,
+} from './image-annotation.js';
 
 const STREAMLINE = 0.65; // 输入流线化系数
 const MAX_ANNOTATION_CANVAS_PIXELS = 16_000_000; // 保持完整 DPR，笔迹不能为了性能被降采样变糊
@@ -161,6 +177,10 @@ class AnnotationPage {
   #container;
   /** 透明指针接收层（始终存在，不占显存；真正的墨迹画布按需创建） */
   #surface = null;
+  /** 图片批注 DOM 层：位于笔迹分块之上、透明指针层之下，不修改 pdf.js 的底图画布 */
+  #imageLayer = null;
+  #imageEls = new Map();
+  #imageTops = new Map();
   #activeCanvas = null;
   #activeCtx = null;
   #handlers;
@@ -225,13 +245,18 @@ class AnnotationPage {
     this.#container = container;
     this.#interactive = !!interactive;
 
+    // 图片批注用 DOM <img> 复用页面叠加层；笔迹仍使用分块 canvas。
+    this.#imageLayer = document.createElement('div');
+    this.#imageLayer.className = 'annotation-images';
+    this.#imageLayer.setAttribute('aria-hidden', 'false');
     // 只放一个透明的指针接收层：没有画布 → 不分配显存、不参与合成。
     // 有历史笔迹时才创建历史画布；落笔时才创建实时画布（见 acquireActiveEntry）。
     this.#surface = document.createElement('div');
     this.#surface.className = 'annotation-surface annotation-active';
     this.#surface.style.position = 'absolute';
     this.#surface.style.inset = '0';
-    container.replaceChildren(this.#surface);
+    container.replaceChildren(this.#imageLayer, this.#surface);
+    if (this.#annotator.getImages(this.#pageIndex).length) this.syncImages();
 
     this.#handlers = {
       pointerdown: (event) => annotator.handlePointerDown(this, event),
@@ -324,6 +349,97 @@ class AnnotationPage {
     return this.#annotator.getStrokes(this.#pageIndex);
   }
 
+  get images() {
+    return this.#annotator.getImages(this.#pageIndex);
+  }
+
+  /* ---------------- 图片批注：DOM 层与实时预览 ---------------- */
+
+  /**
+   * 把当前页的图片批注同步到页面叠加层。
+   * 仅创建/复用一个绝对定位的 <img>；位置、尺寸、旋转、透明度、zIndex 都来自数据模型，
+   * 因此缩放、滚动、翻页、页面旋转后只要重新 layout 就不会漂移。
+   */
+  syncImages() {
+    if (!this.#imageLayer) return;
+    const images = this.#annotator.getImages(this.#pageIndex);
+    const alive = new Set(images.map((image) => image.id));
+    for (const [id, el] of [...this.#imageEls]) {
+      if (alive.has(id)) continue;
+      el.remove();
+      this.#imageEls.delete(id);
+    }
+    for (const image of images) {
+      let el = this.#imageEls.get(image.id);
+      if (!el) {
+        el = document.createElement('img');
+        el.className = 'annotation-image';
+        el.draggable = false;
+        el.decoding = 'async';
+        el.style.position = 'absolute';
+        el.style.display = 'block';
+        el.style.pointerEvents = 'none';
+        el.style.userSelect = 'none';
+        el.style.transformOrigin = '50% 50%';
+        el.dataset.imageId = image.id;
+        this.#imageLayer.appendChild(el);
+        this.#imageEls.set(image.id, el);
+      }
+      const base64 = image.imageData?.base64 || '';
+      const mimeType = image.imageData?.mimeType || 'image/png';
+      if (el.__imageBase64 !== base64 || el.__imageMimeType !== mimeType) {
+        el.__imageBase64 = base64;
+        el.__imageMimeType = mimeType;
+        el.src = imageDataToDataUrl(image.imageData);
+      }
+      const alt = image.altText || '';
+      if (el.alt !== alt) el.alt = alt;
+      el.title = alt;
+      el.style.opacity = String(Number.isFinite(Number(image.opacity)) ? Number(image.opacity) : 1);
+      el.style.zIndex = String(Number.isFinite(Number(image.zIndex)) ? Number(image.zIndex) : 0);
+      el.classList.toggle('is-selected', this.#annotator.isImageSelected?.(image.id) === true);
+      // 批注页刚创建时 viewport 还在异步获取；此时先挂好 <img>，
+      // setView 完成后再排版，避免在无 viewport 时调用坐标换算。
+      if (this.#viewport) {
+        this.#applyImageElementFrame(el, imageAnnotationCssFrame(image, this), image);
+      }
+    }
+  }
+
+  #layoutImages() {
+    if (!this.#viewport) return;
+    for (const image of this.#annotator.getImages(this.#pageIndex)) {
+      const el = this.#imageEls.get(image.id);
+      if (!el) continue;
+      this.#applyImageElementFrame(el, imageAnnotationCssFrame(image, this), image);
+    }
+  }
+
+  #applyImageElementFrame(el, frame, image) {
+    el.style.left = `${frame.cx - frame.width / 2}px`;
+    el.style.top = `${frame.cy - frame.height / 2}px`;
+    el.style.width = `${Math.max(1, frame.width)}px`;
+    el.style.height = `${Math.max(1, frame.height)}px`;
+    const flip = `${image.flipX ? ' scaleX(-1)' : ''}${image.flipY ? ' scaleY(-1)' : ''}`;
+    el.style.transform = `rotate(${frame.rotation || 0}rad)${flip}`;
+  }
+
+  /** 选区拖动/缩放/旋转预览：只改 DOM，不写数据，松手提交后 syncImages 恢复真实数据。 */
+  previewImageFrame(image, frame) {
+    const el = this.#imageEls.get(image.id);
+    if (el) this.#applyImageElementFrame(el, frame, image);
+  }
+
+  previewImageOpacity(image, opacity) {
+    const el = this.#imageEls.get(image.id);
+    if (el) el.style.opacity = String(Number(opacity));
+  }
+
+  previewImageAltText(image, altText) {
+    const el = this.#imageEls.get(image.id);
+    if (el) el.alt = String(altText || '');
+  }
+
   /* ---------------- 视图 / 取景区域 ---------------- */
 
   setView(view) {
@@ -340,6 +456,7 @@ class AnnotationPage {
       this.#maybeUpdateRegion(view, false);
       // 历史笔迹按固定网格分块：滚动只新增新露出的块，已画好的块原样复用。
       this.#syncHistoryTiles(view);
+      this.#layoutImages();
       return;
     }
 
@@ -365,6 +482,7 @@ class AnnotationPage {
         this.#rebuildIndex();
         this.#syncHistoryTiles(this.#lastView ?? view);
         this.#eraserMap?.rebuild();
+        this.syncImages();
         this.#annotator.handleSelectionViewChanged?.(this.#pageIndex);
       })
       .catch((error) => {
@@ -1841,6 +1959,10 @@ class AnnotationPage {
     this.#handlers = null;
     this.#surface?.remove();
     this.#surface = null;
+    for (const el of this.#imageEls.values()) el.remove();
+    this.#imageEls.clear();
+    this.#imageLayer?.remove();
+    this.#imageLayer = null;
     this.#clearHistoryTiles();
     this.#tileDpr = 0;
     this.#disposeActiveCanvases();
@@ -1905,6 +2027,8 @@ export class Annotator {
   #layers = new Map(); // pageNumber -> AnnotationPage
   /** @type {Map<number, Array<object>>} pageIndex(0 基) -> 笔画数组 */
   #strokesByPage = new Map();
+  /** @type {Map<number, Array<object>>} pageIndex(0 基) -> ImageAnnotation 数组 */
+  #imagesByPage = new Map();
   /** 工具状态（UI 只改这里；笔画在 pointerdown 时快照） */
   #tools = {
     active: 'pen',
@@ -2243,26 +2367,42 @@ export class Annotator {
     this.#onInteractionChange?.(!!busy);
   }
 
-  /** 选区控制器已临时隐藏这些笔画；提交时原地改数据、恢复渲染并记入历史栈 */
-  commitHiddenSelectionChanges(pageIndex, changes, hiddenStrokes = null) {
-    if (!Array.isArray(changes) || changes.length === 0) return;
-    const restore = Array.isArray(hiddenStrokes)
-      ? hiddenStrokes
-      : changes.map((change) => change.stroke);
+  /**
+   * 选区控制器已临时隐藏这些笔画；提交时原地改数据、恢复渲染并记入历史栈。
+   * imageChanges 与笔迹改动共用一次历史记录，混合选择拖动/缩放/旋转可一步撤销。
+   */
+  commitHiddenSelectionChanges(pageIndex, changes, hiddenStrokes = null, imageChanges = null) {
+    const strokeChanges = Array.isArray(changes) ? changes : [];
+    const imageChangesList = Array.isArray(imageChanges) ? imageChanges : [];
+    if (strokeChanges.length === 0 && imageChangesList.length === 0) return;
     const layer = this.#layers.get(pageIndex + 1);
-    // 预览期间原笔画已从索引暂时移除，但底层分块可能仍残留旧位置/旧样式的像素。
-    // 提交时把旧几何包围盒和新几何包围盒一起标脏，确保松手后不会继续显示前样式。
-    const oldBoxes = layer?.ready
-      ? restore.map((stroke) => layer.pdfBoxToCssRect(computeStrokeBBox(stroke), 0))
-      : null;
-    for (const change of changes) applyStrokeSnapshot(change.stroke, change.after);
-    layer?.restoreStrokesRendering(restore, {
-      immediate: restore.length <= 200,
-      extraBoxes: oldBoxes,
-    });
-    layer?.rebuildVisibleTilesNow?.();
+    const commands = [];
+    if (strokeChanges.length) {
+      const restore = Array.isArray(hiddenStrokes)
+        ? hiddenStrokes
+        : strokeChanges.map((change) => change.stroke);
+      // 预览期间原笔画已从索引暂时移除，但底层分块可能仍残留旧位置/旧样式的像素。
+      // 提交时把旧几何包围盒和新几何包围盒一起标脏，确保松手后不会继续显示前样式。
+      const oldBoxes = layer?.ready
+        ? restore.map((stroke) => layer.pdfBoxToCssRect(computeStrokeBBox(stroke), 0))
+        : null;
+      for (const change of strokeChanges) applyStrokeSnapshot(change.stroke, change.after);
+      layer?.restoreStrokesRendering(restore, {
+        immediate: restore.length <= 200,
+        extraBoxes: oldBoxes,
+      });
+      layer?.rebuildVisibleTilesNow?.();
+      commands.push(new ModifyStrokesCommand({ pageIndex, changes: strokeChanges }));
+    }
+    if (imageChangesList.length) {
+      for (const change of imageChangesList) applyImageSnapshot(change.image, change.after);
+      layer?.syncImages?.();
+      commands.push(new ModifyImagesCommand({ pageIndex, changes: imageChangesList }));
+    }
     this.#contentRevision += 1;
-    this.#history.record(new ModifyStrokesCommand({ pageIndex, changes }));
+    this.#history.record(
+      commands.length === 1 ? commands[0] : new CompositeCommand({ pageIndex, commands })
+    );
     this.#notify();
   }
 
@@ -2324,6 +2464,42 @@ export class Annotator {
     return this.#strokesByPage.get(pageIndex) ?? [];
   }
 
+  getImages(pageIndex) {
+    return this.#imagesByPage.get(pageIndex) ?? [];
+  }
+
+  hasImages(pageIndex) {
+    const list = this.#imagesByPage.get(pageIndex);
+    return !!list && list.length > 0;
+  }
+
+  /** 浏览模式只读叠加层是否需要挂载（笔迹或图片任一存在） */
+  hasAnnotations(pageIndex) {
+    return this.hasStrokes(pageIndex) || this.hasImages(pageIndex);
+  }
+
+  hasImageSelected(imageId) {
+    return this.#selection?.hasImageId?.(imageId) === true;
+  }
+
+  /** 图片批注总数（含还没落盘的） */
+  get imageCount() {
+    let count = 0;
+    for (const list of this.#imagesByPage.values()) count += list.length;
+    return count;
+  }
+
+  /** 从 UI 侧选中一张图片（上传后自动选中，便于立刻拖动/缩放）。 */
+  selectImage(imageId) {
+    for (const [pageIndex, list] of this.#imagesByPage) {
+      if (list.some((image) => image.id === imageId)) {
+        this.#selection?.selectImages?.([imageId], pageIndex);
+        return true;
+      }
+    }
+    return false;
+  }
+
   /** 内容修订号：主线程用它判断“是否有未写回 PDF 的改动” */
   get contentRevision() {
     return this.#contentRevision;
@@ -2344,6 +2520,7 @@ export class Annotator {
     this.#selection?.clear();
     this.#history.clear();
     this.#strokesByPage.clear();
+    this.#imagesByPage.clear();
     for (const entry of Array.isArray(annotations) ? annotations : []) {
       const pageIndex = Number(entry?.pageIndex);
       if (!Number.isInteger(pageIndex) || pageIndex < 0) continue;
@@ -2366,8 +2543,20 @@ export class Annotator {
           layerOrder: stroke.layerOrder === 'above' ? 'above' : stroke.layerOrder === 'below' ? 'below' : stroke.tool === 'highlighter' ? 'below' : 'pen',
         });
       }
+      const images = deserializeAnnotations(
+        (Array.isArray(entry.images) ? entry.images : []).map((image) => ({
+          ...image,
+          pageIndex,
+        }))
+      );
+      if (images.length) {
+        const imageList = this.#ensureImageList(pageIndex);
+        imageList.push(...images);
+        imageList.sort((a, b) => (a.zIndex || 0) - (b.zIndex || 0));
+      }
     }
     this.#contentRevision += 1;
+    for (const layer of this.#layers.values()) layer.syncImages?.();
     this.#notify();
   }
 
@@ -2385,6 +2574,13 @@ export class Annotator {
       next.set(nextIndex, list);
     }
     this.#strokesByPage = next;
+    const nextImages = new Map();
+    for (const [pageIndex, list] of this.#imagesByPage) {
+      const nextIndex = pageIndex >= insertIndex ? pageIndex + 1 : pageIndex;
+      for (const image of list) image.pageIndex = nextIndex;
+      nextImages.set(nextIndex, list);
+    }
+    this.#imagesByPage = nextImages;
     this.#history.remapPageIndexes((pageIndex) => (pageIndex >= insertIndex ? pageIndex + 1 : pageIndex));
     // 墨迹层也原地平移页号：不能销毁重建，否则 950 页文档插一页会卡死
     const nextLayers = new Map();
@@ -2394,18 +2590,30 @@ export class Annotator {
       nextLayers.set(nextPageNumber, layer);
     }
     this.#layers = nextLayers;
+    for (const layer of this.#layers.values()) layer.syncImages?.();
     this.#notify();
   }
 
-  /** 清空某一页的全部笔迹（可撤销：记录为一次 EraseStrokesCommand） */
+  /** 清空某一页的全部批注（笔迹 + 图片，可撤销：混合时合成为一个 CompositeCommand） */
   clearPage(pageNumber) {
     const pageIndex = Math.max(0, Math.trunc(Number(pageNumber)) - 1);
-    const list = this.#strokesByPage.get(pageIndex);
-    if (!list || list.length === 0) return false;
+    const list = this.#strokesByPage.get(pageIndex) || [];
+    const imageList = this.#imagesByPage.get(pageIndex) || [];
+    if (list.length === 0 && imageList.length === 0) return false;
     this.finishActiveGesture();
     this.#selection?.clear();
-    const entries = list.map((stroke, index) => ({ stroke, index }));
-    this.#history.execute(new EraseStrokesCommand({ pageIndex, entries }));
+    const commands = [];
+    if (list.length) {
+      const entries = list.map((stroke, index) => ({ stroke, index }));
+      commands.push(new EraseStrokesCommand({ pageIndex, entries }));
+    }
+    if (imageList.length) {
+      const entries = imageList.map((image, index) => ({ image, index }));
+      commands.push(new RemoveImagesCommand({ pageIndex, entries }));
+    }
+    this.#history.execute(
+      commands.length === 1 ? commands[0] : new CompositeCommand({ pageIndex, commands })
+    );
     return true;
   }
 
@@ -2416,6 +2624,7 @@ export class Annotator {
     this.finishActiveGesture();
     this.#selection?.clear();
     this.#strokesByPage.delete(pageIndex);
+    this.#imagesByPage.delete(pageIndex);
     const next = new Map();
     for (const [oldIndex, list] of this.#strokesByPage) {
       const nextIndex = oldIndex > pageIndex ? oldIndex - 1 : oldIndex;
@@ -2423,6 +2632,13 @@ export class Annotator {
       next.set(nextIndex, list);
     }
     this.#strokesByPage = next;
+    const nextImages = new Map();
+    for (const [oldIndex, list] of this.#imagesByPage) {
+      const nextIndex = oldIndex > pageIndex ? oldIndex - 1 : oldIndex;
+      for (const image of list) image.pageIndex = nextIndex;
+      nextImages.set(nextIndex, list);
+    }
+    this.#imagesByPage = nextImages;
     this.#history.removePage(pageIndex);
     const deletedPageNumber = pageIndex + 1;
     this.#layers.get(deletedPageNumber)?.destroy();
@@ -2434,6 +2650,7 @@ export class Annotator {
       nextLayers.set(nextPageNumber, layer);
     }
     this.#layers = nextLayers;
+    for (const layer of this.#layers.values()) layer.syncImages?.();
     this.#notify();
   }
 
@@ -2450,8 +2667,11 @@ export class Annotator {
    */
   exportAnnotations() {
     const pages = [];
-    for (const [pageIndex, list] of this.#strokesByPage) {
-      if (!Array.isArray(list) || list.length === 0) continue;
+    const pageIndexes = new Set([...this.#strokesByPage.keys(), ...this.#imagesByPage.keys()]);
+    for (const pageIndex of pageIndexes) {
+      const list = this.#strokesByPage.get(pageIndex) || [];
+      const imageList = this.#imagesByPage.get(pageIndex) || [];
+      if (!Array.isArray(list) || (list.length === 0 && imageList.length === 0)) continue;
       pages.push({
         pageIndex,
         strokes: list.map((stroke) => ({
@@ -2466,6 +2686,7 @@ export class Annotator {
           layerOrder: stroke.layerOrder ?? 'pen',
           points: stroke.points.map((point) => ({ x: point.x, y: point.y })),
         })),
+        images: serializeAnnotations(imageList),
       });
     }
     pages.sort((a, b) => a.pageIndex - b.pageIndex);
@@ -2478,8 +2699,10 @@ export class Annotator {
     this.#selection?.clear();
     this.#contentRevision += 1;
     this.#strokesByPage.clear();
+    this.#imagesByPage.clear();
     this.#history.clear();
     for (const layer of this.#layers.values()) layer.resetStrokes();
+    for (const layer of this.#layers.values()) layer.syncImages?.();
     this.#notify();
   }
 
@@ -2497,6 +2720,89 @@ export class Annotator {
       if (appended) layer.addStrokeRendering(stroke);
       else layer.restoreStrokesRendering([stroke], { immediate: true });
     }
+    this.#notify();
+  }
+
+  /* ---------------- 图片批注原子操作（历史命令调用） ---------------- */
+
+  /**
+   * UI/适配器新增图片批注：自动排到当前页最上层并进入同一个撤销栈。
+   * 注意：导入 PDF 时走 importAnnotations，不经过这里。
+   */
+  addImageAnnotation(imageOrPayload, { autoZIndex = true } = {}) {
+    const image = createImageAnnotation(imageOrPayload);
+    if (autoZIndex) {
+      const list = this.#imagesByPage.get(image.pageIndex) || [];
+      const maxZ = list.reduce(
+        (max, item) => (Number.isFinite(Number(item.zIndex)) ? Math.max(max, Number(item.zIndex)) : max),
+        -1
+      );
+      image.zIndex = maxZ + 1;
+    }
+    this.#history.execute(new AddImagesCommand({ pageIndex: image.pageIndex, images: [image] }));
+    return image;
+  }
+
+  applyAddImages(pageIndex, images) {
+    if (!Array.isArray(images) || images.length === 0) return;
+    this.#contentRevision += 1;
+    const list = this.#ensureImageList(pageIndex);
+    for (const image of images) {
+      image.pageIndex = pageIndex;
+      list.push(image);
+    }
+    this.#layers.get(pageIndex + 1)?.syncImages?.();
+    this.#notify();
+  }
+
+  applyRemoveImages(pageIndex, imageIds) {
+    const list = this.#imagesByPage.get(pageIndex);
+    if (!list || !Array.isArray(imageIds) || imageIds.length === 0) return [];
+    this.#contentRevision += 1;
+    const removed = [];
+    for (const imageId of imageIds) {
+      const index = list.findIndex((image) => image.id === imageId);
+      if (index < 0) continue;
+      removed.push({ image: list[index], index });
+      list.splice(index, 1);
+    }
+    if (removed.length) this.#layers.get(pageIndex + 1)?.syncImages?.();
+    this.#notify();
+    return removed;
+  }
+
+  applyRestoreImages(pageIndex, entries) {
+    if (!Array.isArray(entries) || entries.length === 0) return;
+    this.#contentRevision += 1;
+    const list = this.#ensureImageList(pageIndex);
+    const sorted = [...entries].sort((a, b) => a.index - b.index);
+    for (const entry of sorted) {
+      const at = clamp(entry.index, 0, list.length);
+      entry.image.pageIndex = pageIndex;
+      list.splice(at, 0, entry.image);
+    }
+    this.#layers.get(pageIndex + 1)?.syncImages?.();
+    this.#notify();
+  }
+
+  applyImageSnapshots(pageIndex, changes, which = 'after') {
+    if (!Array.isArray(changes) || changes.length === 0) return;
+    for (const change of changes) {
+      const snapshot = which === 'before' ? change.before : change.after;
+      applyImageSnapshot(change.image, snapshot);
+    }
+    this.#layers.get(pageIndex + 1)?.syncImages?.();
+    this.#contentRevision += 1;
+    this.#notify();
+  }
+
+  /** 样式/Alt Text 等提交：先更新数据并记录历史，再同步页面图片 DOM。 */
+  commitImageChanges(pageIndex, changes) {
+    if (!Array.isArray(changes) || changes.length === 0) return;
+    for (const change of changes) applyImageSnapshot(change.image, change.after);
+    this.#layers.get(pageIndex + 1)?.syncImages?.();
+    this.#contentRevision += 1;
+    this.#history.record(new ModifyImagesCommand({ pageIndex, changes }));
     this.#notify();
   }
 
@@ -2940,6 +3246,15 @@ export class Annotator {
     if (!list) {
       list = [];
       this.#strokesByPage.set(pageIndex, list);
+    }
+    return list;
+  }
+
+  #ensureImageList(pageIndex) {
+    let list = this.#imagesByPage.get(pageIndex);
+    if (!list) {
+      list = [];
+      this.#imagesByPage.set(pageIndex, list);
     }
     return list;
   }

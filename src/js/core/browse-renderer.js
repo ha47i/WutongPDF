@@ -381,7 +381,7 @@ export class BrowseRenderer {
     const annotator = this.#annotator;
     if (!annotator || !state.placeholder) return;
     const pageNumber = state.pageNumber;
-    const wants = annotator.hasStrokes(pageNumber - 1);
+    const wants = annotator.hasAnnotations(pageNumber - 1);
     if (!wants) {
       if (state.annotationLayer) {
         annotator.detachPage(pageNumber);

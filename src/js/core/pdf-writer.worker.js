@@ -27,7 +27,8 @@
 
 /* global importScripts, PDFLib, self, crypto */
 
-importScripts('../../libs/pdf-lib.min.js');
+// 继承 Worker 入口的版本查询参数，避免 pdf-lib 命中旧缓存。
+importScripts('../../libs/pdf-lib.min.js' + (self.location?.search || ''));
 
 const CSS_UNITS = 96 / 72; // 100% 缩放时 1 PDF pt = 96/72 CSS px
 const APP_NAME = 'MyPdfAnnotApp';
@@ -35,6 +36,8 @@ const CREATED_BY = 'myapp';
 const SCHEMA_VERSION = 1;
 // 阶段八：批注 /NM 指纹前缀（外部导入时第一优先级识别）
 const ANNOTATION_ID_PREFIX = 'iceliuli:';
+const IMAGE_ANNOTATION_ID_PREFIX = 'iceliuli:image:';
+const IMAGE_ANNOTATION_KEY = 'MyPdfAnnotApp';
 const PDF_DATE_PAD = (value) => String(value).padStart(2, '0');
 
 let PDF = null;
@@ -130,27 +133,45 @@ async function buildPdf({ buffer, annotations, meta, pages = null, requestId }) 
     const context = pdfDoc.context;
 
     // 按 pageIndex 分组（保持输入顺序）
-    const byPage = new Map();
+    const strokesByPage = new Map();
+    const imagesByPage = new Map();
     const input = Array.isArray(annotations) ? annotations : [];
     for (const entry of input) {
-      if (!entry || !Array.isArray(entry.strokes) || entry.strokes.length === 0) continue;
+      if (!entry) continue;
+      const strokes = Array.isArray(entry.strokes) ? entry.strokes : [];
+      const images = Array.isArray(entry.images) ? entry.images : [];
+      if (strokes.length === 0 && images.length === 0) continue;
       const pageIndex = Number(entry.pageIndex) | 0;
-      if (!byPage.has(pageIndex)) byPage.set(pageIndex, []);
-      byPage.get(pageIndex).push(...entry.strokes);
+      if (strokes.length) {
+        if (!strokesByPage.has(pageIndex)) strokesByPage.set(pageIndex, []);
+        strokesByPage.get(pageIndex).push(...strokes);
+      }
+      if (images.length) {
+        if (!imagesByPage.has(pageIndex)) imagesByPage.set(pageIndex, []);
+        imagesByPage.get(pageIndex).push(...images);
+      }
     }
-    const totalStrokes = [...byPage.values()].reduce((sum, list) => sum + list.length, 0);
-    postProgress('load', 8, `已解析 ${pdfPages.length} 页 · 待写入 ${totalStrokes} 条笔迹`);
+    const totalStrokes = [...strokesByPage.values()].reduce((sum, list) => sum + list.length, 0);
+    const totalImages = [...imagesByPage.values()].reduce((sum, list) => sum + list.length, 0);
+    const totalAnnotations = totalStrokes + totalImages;
+    postProgress(
+      'load',
+      8,
+      `已解析 ${pdfPages.length} 页 · 待写入 ${totalStrokes} 条笔迹、${totalImages} 张图片`
+    );
     await yieldTick();
 
     const stats = {
       pages: pdfPages.length,
       annotations: 0,
+      images: 0,
+      extractedImages: 0,
       highlighterCount: 0,
       arrowCount: 0,
       rotatedPages: 0,
       fingerprints: 0,
     };
-    let doneStrokes = 0;
+    let doneAnnotations = 0;
     const stamp = createStamp();
     const appMeta = {
       appName: APP_NAME,
@@ -166,7 +187,8 @@ async function buildPdf({ buffer, annotations, meta, pages = null, requestId }) 
       if (pageRotation !== 0) stats.rotatedPages += 1;
       // PDF 里注释的叠放 = Annots 数组顺序；按应用内的三组层级排序后写入，
       // 这样导出后「荧光笔在普通笔迹上/下」的观感与编辑器里完全一致。
-      const strokes = orderStrokesForWrite(byPage.get(pageIndex) || []);
+      const strokes = orderStrokesForWrite(strokesByPage.get(pageIndex) || []);
+      const images = orderImagesForWrite(imagesByPage.get(pageIndex) || []);
       const annotationLayers = [];
 
       for (const stroke of strokes) {
@@ -187,10 +209,31 @@ async function buildPdf({ buffer, annotations, meta, pages = null, requestId }) 
             layerOrder: stroke.tool === 'highlighter' ? (stroke.layerOrder === 'above' ? 'above' : 'below') : 'pen',
           });
         }
-        doneStrokes += 1;
-        if (doneStrokes % 6 === 0 || doneStrokes === totalStrokes) {
-          const percent = 8 + Math.round((doneStrokes / Math.max(1, totalStrokes)) * 70);
-          postProgress('annotate', percent, `写入批注 ${doneStrokes}/${totalStrokes} · 第 ${pageIndex + 1} 页`);
+        doneAnnotations += 1;
+        if (doneAnnotations % 6 === 0 || doneAnnotations === totalAnnotations) {
+          const percent = 8 + Math.round((doneAnnotations / Math.max(1, totalAnnotations)) * 70);
+          postProgress('annotate', percent, `写入批注 ${doneAnnotations}/${totalAnnotations} · 第 ${pageIndex + 1} 页`);
+          await yieldTick();
+        }
+      }
+
+      for (const image of images) {
+        const ok = await addImageAnnotation({
+          pdfDoc,
+          context,
+          page,
+          image,
+          pageIndex,
+          pageRotation,
+          stamp,
+          stats,
+        });
+        if (!ok) throw new Error(`图片批注写入失败：${image?.id || '(缺少 id)'}`);
+        stats.images += 1;
+        doneAnnotations += 1;
+        if (doneAnnotations % 3 === 0 || doneAnnotations === totalAnnotations) {
+          const percent = 8 + Math.round((doneAnnotations / Math.max(1, totalAnnotations)) * 70);
+          postProgress('annotate', percent, `写入批注 ${doneAnnotations}/${totalAnnotations} · 第 ${pageIndex + 1} 页`);
           await yieldTick();
         }
       }
@@ -201,7 +244,7 @@ async function buildPdf({ buffer, annotations, meta, pages = null, requestId }) 
         page,
         pageIndex,
         pageRotation,
-        annotationCount: strokes.length,
+        annotationCount: strokes.length + images.length,
         annotationLayers,
         appMeta,
         stats,
@@ -221,7 +264,10 @@ async function buildPdf({ buffer, annotations, meta, pages = null, requestId }) 
     if (stats.annotations !== totalStrokes) {
       throw new Error(`批注写入数量不一致：期望 ${totalStrokes} 条，实际写入 ${stats.annotations} 条`);
     }
-    for (const pageIndex of byPage.keys()) {
+    if (stats.images !== totalImages) {
+      throw new Error(`图片批注写入数量不一致：期望 ${totalImages} 张，实际写入 ${stats.images} 张`);
+    }
+    for (const pageIndex of new Set([...strokesByPage.keys(), ...imagesByPage.keys()])) {
       if (pageIndex < 0 || pageIndex >= pdfPages.length) {
         throw new Error(`批注页索引越界：${pageIndex}（文档共 ${pdfPages.length} 页）`);
       }
@@ -325,6 +371,8 @@ async function importPdf({ buffer, requestId }) {
         // 操作纪律：先快照，再遍历；之后只从 snapshot 决定保留/移除
         const snapshot = annots.asArray().slice();
         const keptEntries = [];
+        const pageStrokes = [];
+        const pageImages = [];
         let removedOnPage = 0;
         for (const entry of snapshot) {
           const dict = entry instanceof PDFRef ? context.lookup(entry) : entry;
@@ -334,6 +382,15 @@ async function importPdf({ buffer, requestId }) {
           }
           const subtype = decodeName(dict.lookup(PDFName.of('Subtype')));
           const nm = decodeText(dict.lookup(PDFName.of('NM')));
+          // 本应用导出的图片批注：Stamp + 自定义元数据，优先还原并移除原批注
+          const importedImage = parseImportedImage({ lib, context, dict, pageIndex, nm });
+          if (importedImage) {
+            pageImages.push(importedImage);
+            stats.extracted += 1;
+            stats.extractedImages += 1;
+            removedOnPage += 1;
+            continue;
+          }
           const isPriority = nm.startsWith(ANNOTATION_ID_PREFIX);
           const isInk = subtype === 'Ink';
           if (!isPriority && !isInk) {
@@ -347,7 +404,7 @@ async function importPdf({ buffer, requestId }) {
             keptEntries.push(entry);
             continue;
           }
-          annotations.push({ pageIndex, strokes });
+          pageStrokes.push(...strokes);
           stats.extracted += 1;
           stats.extractedStrokes += strokes.length;
           removedOnPage += 1;
@@ -357,6 +414,9 @@ async function importPdf({ buffer, requestId }) {
           for (const entry of keptEntries) newArray.push(entry);
           page.node.set(annotsKey, newArray);
           stats.cleanedPages += 1;
+        }
+        if (pageStrokes.length || pageImages.length) {
+          annotations.push({ pageIndex, strokes: pageStrokes, images: pageImages });
         }
         stats.kept += keptEntries.length;
       }
@@ -577,6 +637,68 @@ function parseImportedInk({ lib, context, dict, pageIndex, nm, subtype, layerMap
   }
   return strokes;
 }
+
+/**
+ * 从 Stamp 批注的 /MyPdfAnnotApp 字典还原 ImageAnnotation。
+ * 返回 null 表示不是本应用写入的图片批注（调用方应保留原批注，不能误删）。
+ */
+function parseImportedImage({ lib, context, dict, pageIndex, nm }) {
+  const { PDFName, PDFDict } = lib;
+  const metadataRaw = resolvePdfObject(dict.lookup(PDFName.of(IMAGE_ANNOTATION_KEY)), context);
+  if (!(metadataRaw instanceof PDFDict)) return null;
+  const readText = (key) =>
+    decodeText(resolvePdfObject(metadataRaw.lookup(PDFName.of(key)), context));
+  const readNumber = (key) => {
+    const value = resolvePdfObject(metadataRaw.lookup(PDFName.of(key)), context);
+    return typeof value?.asNumber === 'function' ? value.asNumber() : NaN;
+  };
+  // /Type 在 PDF 里是 Name（asString 会带前导斜杠），兼容两种读取结果。
+  const metadataType = readText('Type');
+  if (metadataType !== 'ImageAnnotation' && metadataType !== '/ImageAnnotation') return null;
+  const rect = numberArrayFrom(metadataRaw.lookup(PDFName.of('ImageRect')), context);
+  if (rect.length < 4) return null;
+  // 大段 base64 不能用 pdf-lib 的 PDFString.decodeText()（内部展开参数会爆栈），
+  // 它本身是 ASCII，直接 asString() 即可。
+  const imageDataRaw = resolvePdfObject(metadataRaw.lookup(PDFName.of('ImageData')), context);
+  let base64 = '';
+  try {
+    base64 =
+      typeof imageDataRaw?.asString === 'function'
+        ? imageDataRaw.asString()
+        : decodeText(imageDataRaw);
+  } catch {
+    base64 = '';
+  }
+  const mimeType = readText('MimeType');
+  if (!base64 || !mimeType) return null;
+  let meta = {};
+  try {
+    meta = JSON.parse(readText('Meta') || '{}');
+  } catch {
+    meta = {};
+  }
+  if (!meta || typeof meta !== 'object' || Array.isArray(meta)) meta = {};
+  const rotation = Number.isFinite(readNumber('Rotation')) ? readNumber('Rotation') : 0;
+  const opacityValue = readNumber('Opacity');
+  const opacity = Number.isFinite(opacityValue) ? clamp(opacityValue, 0, 1) : 1;
+  const zIndexValue = readNumber('ZIndex');
+  return {
+    id: readText('Id') || nm || `${IMAGE_ANNOTATION_ID_PREFIX}${createUuid()}`,
+    type: 'image',
+    pageIndex,
+    sourceType: readText('SourceType') || 'uploaded-image',
+    imageData: { base64, mimeType },
+    rect: { x: rect[0], y: rect[1], width: rect[2], height: rect[3] },
+    rotation,
+    opacity,
+    zIndex: Number.isFinite(zIndexValue) ? Math.trunc(zIndexValue) : 0,
+    flipX: readNumber('FlipX') > 0.5,
+    flipY: readNumber('FlipY') > 0.5,
+    altText: readText('AltText') || '',
+    description: readText('Description') || '',
+    meta: { ...meta, mimeType: meta.mimeType || mimeType },
+  };
+}
 /* ---------------- 几何 / 样式辅助 ---------------- */
 
 function createUuid() {
@@ -627,6 +749,168 @@ function orderStrokesForWrite(strokes) {
     .map((stroke, index) => ({ stroke, index, rank: strokeLayerRank(stroke) }))
     .sort((a, b) => a.rank - b.rank || a.index - b.index)
     .map((item) => item.stroke);
+}
+
+/** 图片批注按 zIndex 升序写入；同层保持应用内数组顺序（后写覆盖先写）。 */
+function orderImagesForWrite(images) {
+  return images
+    .map((image, index) => ({ image, index, zIndex: Number(image?.zIndex) || 0 }))
+    .sort((a, b) => a.zIndex - b.zIndex || a.index - b.index)
+    .map((item) => item.image);
+}
+
+function normalizeImageRotationDegrees(value) {
+  let angle = Number(value) || 0;
+  angle %= 360;
+  if (angle > 180) angle -= 360;
+  if (angle <= -180) angle += 360;
+  return angle;
+}
+
+function base64ToBytes(base64) {
+  const text = String(base64 || '');
+  if (!text) return new Uint8Array();
+  const binary = atob(text);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i += 1) bytes[i] = binary.charCodeAt(i);
+  return bytes;
+}
+
+/**
+ * pdf-lib 写入图片批注：embedPng / embedJpg 后生成 Appearance Form XObject，
+ * 以 Stamp 批注保存完整可编辑元数据（图片 base64、rect、rotation、opacity、zIndex、altText、meta）。
+ *
+ * 为什么用 Stamp + Appearance 而不直接把 page.drawImage 烘进页面内容：
+ *   - 直接烘进页面后无法在下次进入批注模式时“移除图片再编辑”；
+ *   - Appearance 中同样是 pdf-lib 图片 XObject + 旋转/透明度矩阵，视觉效果与 drawImage 等价；
+ *   - Stamp 可被常规阅读器显示，同时能被本应用无损提取回 ImageAnnotation。
+ */
+async function addImageAnnotation({
+  pdfDoc,
+  context,
+  page,
+  image,
+  pageIndex,
+  stamp,
+  stats,
+}) {
+  const { PDFName, PDFNumber, PDFString } = PDF;
+  const rect = image?.rect;
+  if (
+    !rect ||
+    !Number.isFinite(Number(rect.x)) ||
+    !Number.isFinite(Number(rect.y)) ||
+    !(Number(rect.width) > 0) ||
+    !(Number(rect.height) > 0)
+  ) {
+    return false;
+  }
+  let imageData = image.imageData;
+  if (typeof imageData === 'string') {
+    const match = /^data:([^;,]+)?;base64,([\s\S]*)$/i.exec(imageData);
+    if (match) imageData = { mimeType: match[1] || '', base64: match[2] };
+  }
+  const mimeType = String(imageData?.mimeType || '').trim().toLowerCase() === 'image/jpg'
+    ? 'image/jpeg'
+    : String(imageData?.mimeType || '').trim().toLowerCase();
+  const base64 = String(imageData?.base64 || '');
+  if (!base64) return false;
+  let bytes;
+  try {
+    bytes = base64ToBytes(base64);
+  } catch (error) {
+    throw new Error(`图片 ${image.id || ''} 的 base64 数据无效`);
+  }
+  if (!bytes.length) return false;
+  let embedded;
+  if (mimeType === 'image/png') embedded = await pdfDoc.embedPng(bytes);
+  else if (mimeType === 'image/jpeg') embedded = await pdfDoc.embedJpg(bytes);
+  else throw new Error(`图片 ${image.id || ''} 的格式 ${mimeType || '(未知)'} 不能直接嵌入 PDF，请先转为 PNG/JPEG`);
+
+  const x = Number(rect.x);
+  const y = Number(rect.y);
+  const width = Number(rect.width);
+  const height = Number(rect.height);
+  const rotation = normalizeImageRotationDegrees(image.rotation);
+  const opacity = clamp(Number.isFinite(Number(image.opacity)) ? Number(image.opacity) : 1, 0, 1);
+  const flipX = !!image.flipX;
+  const flipY = !!image.flipY;
+  const angle = (rotation * Math.PI) / 180;
+  const cos = Math.cos(angle);
+  const sin = Math.sin(angle);
+  // 视觉顺时针 rotation 在 PDF user space（y 向上）里对应 -rotation；
+  // 外观流局部坐标以 /Rect 左下角为原点，因此中心在 (ax, ay)。
+  const ax = (Math.abs(cos) * width + Math.abs(sin) * height) / 2;
+  const ay = (Math.abs(sin) * width + Math.abs(cos) * height) / 2;
+  const cx = x + width / 2;
+  const cy = y + height / 2;
+  let extGStateRef = null;
+  if (opacity < 0.999) {
+    const extGState = context.obj({
+      Type: PDFName.of('ExtGState'),
+      ca: PDFNumber.of(round3(opacity)),
+      CA: PDFNumber.of(round3(opacity)),
+    });
+    extGStateRef = context.register(extGState);
+  }
+  const lines = ['q'];
+  if (extGStateRef) lines.push('/GS0 gs');
+  lines.push(`1 0 0 1 ${fmt(ax)} ${fmt(ay)} cm`);
+  lines.push(`${fmt(cos)} ${fmt(-sin)} ${fmt(sin)} ${fmt(cos)} 0 0 cm`);
+  const sx = (flipX ? -1 : 1) * width;
+  const sy = (flipY ? -1 : 1) * height;
+  const ex = flipX ? width / 2 : -width / 2;
+  const ey = flipY ? height / 2 : -height / 2;
+  lines.push(`${fmt(sx)} 0 0 ${fmt(sy)} ${fmt(ex)} ${fmt(ey)} cm`);
+  lines.push('/Im0 Do', 'Q');
+  const resources = { XObject: { Im0: embedded.ref } };
+  if (extGStateRef) resources.ExtGState = { GS0: extGStateRef };
+  const formStream = context.stream(lines.join('\n'), {
+    Type: 'XObject',
+    Subtype: 'Form',
+    FormType: 1,
+    BBox: [0, 0, round3(ax * 2), round3(ay * 2)],
+    Resources: resources,
+  });
+  const appearanceRef = context.register(formStream);
+  const nm = String(image.id || `${IMAGE_ANNOTATION_ID_PREFIX}${createUuid()}`);
+  const annotationRefNumber = nm.startsWith(IMAGE_ANNOTATION_ID_PREFIX)
+    ? nm
+    : `${IMAGE_ANNOTATION_ID_PREFIX}${nm}`;
+  const altText = image.altText || '';
+  const metaJson = JSON.stringify(image.meta || {});
+  const annotation = context.obj({});
+  annotation.set(PDFName.of('Type'), PDFName.of('Annot'));
+  annotation.set(PDFName.of('Subtype'), PDFName.of('Stamp'));
+  annotation.set(PDFName.of('Rect'), context.obj([cx - ax, cy - ay, cx + ax, cy + ay]));
+  annotation.set(PDFName.of('P'), page.ref);
+  annotation.set(PDFName.of('F'), PDFNumber.of(4));
+  annotation.set(PDFName.of('NM'), PDFString.of(annotationRefNumber));
+  annotation.set(PDFName.of('M'), PDFString.of(formatPdfDate(stamp.now)));
+  annotation.set(PDFName.of('Name'), PDFName.of('Image'));
+  annotation.set(PDFName.of('Contents'), pdfText(altText));
+  annotation.set(PDFName.of('CA'), PDFNumber.of(round3(opacity)));
+  annotation.set(PDFName.of('AP'), context.obj({ N: appearanceRef }));
+
+  const metadata = context.obj({});
+  metadata.set(PDFName.of('Type'), PDFName.of('ImageAnnotation'));
+  metadata.set(PDFName.of('SchemaVersion'), PDFNumber.of(1));
+  metadata.set(PDFName.of('Id'), pdfText(annotationRefNumber));
+  metadata.set(PDFName.of('SourceType'), pdfText(image.sourceType || 'uploaded-image'));
+  metadata.set(PDFName.of('ImageRect'), context.obj([x, y, width, height]));
+  metadata.set(PDFName.of('Rotation'), PDFNumber.of(round3(rotation)));
+  metadata.set(PDFName.of('Opacity'), PDFNumber.of(round3(opacity)));
+  metadata.set(PDFName.of('ZIndex'), PDFNumber.of(Math.trunc(Number(image.zIndex) || 0)));
+  metadata.set(PDFName.of('FlipX'), PDFNumber.of(flipX ? 1 : 0));
+  metadata.set(PDFName.of('FlipY'), PDFNumber.of(flipY ? 1 : 0));
+  metadata.set(PDFName.of('AltText'), pdfText(altText));
+  metadata.set(PDFName.of('Description'), pdfText(image.description || ''));
+  metadata.set(PDFName.of('MimeType'), PDFString.of(mimeType));
+  metadata.set(PDFName.of('ImageData'), PDFString.of(base64));
+  metadata.set(PDFName.of('Meta'), pdfText(metaJson));
+  annotation.set(PDFName.of(IMAGE_ANNOTATION_KEY), metadata);
+  page.node.addAnnot(context.register(annotation));
+  return true;
 }
 /** 文本写入：ASCII 用普通字符串，非 ASCII（如中文文件名）用 UTF-16BE 的 PDFHexString */
 function pdfText(value) {

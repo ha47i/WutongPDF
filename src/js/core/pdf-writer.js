@@ -89,6 +89,8 @@ export class PdfWriterClient {
   #ensureWorker() {
     if (this.#worker) return this.#worker;
     const url = new URL('./pdf-writer.worker.js', import.meta.url);
+    // 继承模块入口的缓存版本号，避免 Worker 继续加载旧脚本。
+    url.search = new URL(import.meta.url).search;
     const worker = new Worker(url);
     worker.addEventListener('message', (event) => this.#onMessage(event));
     worker.addEventListener('error', (event) => {

@@ -5,7 +5,7 @@
   "type": "module",
   "scripts": {
     "tauri": "tauri",
-    "test": "node --test tests/adapters.test.mjs tests/selection.test.mjs"
+    "test": "node --test tests/adapters.test.mjs tests/selection.test.mjs tests/image-annotation.test.mjs tests/cache.test.mjs"
   },
   "devDependencies": {
     "@tauri-apps/cli": "^2"
