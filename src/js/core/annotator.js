@@ -1754,7 +1754,7 @@ class AnnotationPage {
    * @param {{immediate?: boolean}} [options] immediate=true 用于橡皮擦拖动：
    *   只同步重画被删笔迹的包围盒，保证实时擦除；撤销/清空等批量操作走异步分块重画。
    */
-  removeStrokesRendering(strokes, { immediate = false } = {}) {
+  removeStrokesRendering(strokes, { immediate = false, skipPaint = false } = {}) {
     if (!this.#viewport || !strokes.length) return;
     const region = { minX: Infinity, minY: Infinity, maxX: -Infinity, maxY: -Infinity };
     const boxes = [];
@@ -1766,13 +1766,15 @@ class AnnotationPage {
     }
     this.#syncOrder();
     // immediate=true：橡皮擦命中即擦；否则走切片队列，避免批量删除时卡住整帧。
-    if (immediate && boxes.length) this.#redrawBoxesImmediately(boxes);
-    else this.#redrawPdfRegion(region);
+    if (!skipPaint) {
+      if (immediate && boxes.length) this.#redrawBoxesImmediately(boxes);
+      else this.#redrawPdfRegion(region);
+    }
     this.#eraserMap?.removeStrokes(strokes);
   }
 
   /** 撤销删除：把笔画插回原位置，做一次脏矩形重绘（要按叠放顺序重画） */
-  restoreStrokesRendering(strokes, { immediate = false, extraBoxes = null } = {}) {
+  restoreStrokesRendering(strokes, { immediate = false, extraBoxes = null, skipPaint = false } = {}) {
     if (!this.#viewport || !strokes.length) return;
     const region = { minX: Infinity, minY: Infinity, maxX: -Infinity, maxY: -Infinity };
     const boxes = [];
@@ -1785,11 +1787,13 @@ class AnnotationPage {
     }
     this.#syncOrder();
     // 撤销擦除 / 重做新增：少量笔迹立即局部重画，避免等异步分块造成“点了没反应”
-    if (immediate && boxes.length) this.#redrawBoxesImmediately(boxes);
-    else {
-      this.#redrawPdfRegion(region);
-      if (Array.isArray(extraBoxes)) {
-        for (const box of extraBoxes) this.#redrawCssRect(box);
+    if (!skipPaint) {
+      if (immediate && boxes.length) this.#redrawBoxesImmediately(boxes);
+      else {
+        this.#redrawPdfRegion(region);
+        if (Array.isArray(extraBoxes)) {
+          for (const box of extraBoxes) this.#redrawCssRect(box);
+        }
       }
     }
     this.#eraserMap?.restoreStrokes(strokes);
@@ -1800,33 +1804,59 @@ class AnnotationPage {
    * 只靠局部 clearRect 在隐藏期间的分块补画/取消队列交错时，可能残留旧位置或旧样式像素；
    * 这里同步重建能保证松手当帧看到的就是最终结果。
    */
+  #rebuildTileNow(tile) {
+    tile.paint = null;
+    this.#paintQueue.delete(tile);
+    const items = this.#tileItems(tile);
+    this.#rememberTileLayers(tile, items);
+    const keys = new Set(items.map((item) => item.key));
+    for (const [key, layer] of [...tile.layers]) {
+      if (!keys.has(key)) {
+        layer.canvas.width = 0;
+        layer.canvas.height = 0;
+        layer.canvas.remove();
+        tile.layers.delete(key);
+      }
+    }
+    // 同一子层会被多个 item 命中，清空一次后统一按顺序绘制。
+    const cleared = new Set();
+    for (const item of items) {
+      const layer = this.#tileLayer(tile, item.band, item.run, item.kind);
+      if (!cleared.has(item.key)) {
+        this.#clearTileLayer(layer);
+        cleared.add(item.key);
+      }
+      this.#drawHistoryStroke(layer.ctx, item.stroke);
+    }
+  }
+
   rebuildVisibleTilesNow() {
     if (this.#destroyed || !this.#viewport) return;
     this.#historyPathCache.clear();
     this.#paintQueue.clear();
     for (const tile of this.#tiles.values()) {
-      tile.paint = null;
-      const items = this.#tileItems(tile);
-      this.#rememberTileLayers(tile, items);
-      const keys = new Set(items.map((item) => item.key));
-      for (const [key, layer] of [...tile.layers]) {
-        if (!keys.has(key)) {
-          layer.canvas.width = 0;
-          layer.canvas.height = 0;
-          layer.canvas.remove();
-          tile.layers.delete(key);
+      this.#rebuildTileNow(tile);
+    }
+  }
+
+  /**
+   * 只同步重建与给定 CSS 矩形相交的可见分块。
+   * 面积擦除会在拖动中不断拆分笔迹：用局部整块重建替代整页重绘，
+   * 既保证新分段与旧像素在同一帧更新（实时预览），又避免每步重画整页。
+   */
+  rebuildTilesInCssRectsNow(rects) {
+    if (this.#destroyed || !this.#viewport) return;
+    const list = (Array.isArray(rects) ? rects : [rects]).filter(Boolean);
+    if (!list.length) return;
+    for (const tile of this.#tiles.values()) {
+      let hit = false;
+      for (const rect of list) {
+        if (intersectRect(rect, tile.rect)) {
+          hit = true;
+          break;
         }
       }
-      // 同一子层会被多个 item 命中，清空一次后统一按顺序绘制。
-      const cleared = new Set();
-      for (const item of items) {
-        const layer = this.#tileLayer(tile, item.band, item.run, item.kind);
-        if (!cleared.has(item.key)) {
-          this.#clearTileLayer(layer);
-          cleared.add(item.key);
-        }
-        this.#drawHistoryStroke(layer.ctx, item.stroke);
-      }
+      if (hit) this.#rebuildTileNow(tile);
     }
   }
 
@@ -3726,10 +3756,23 @@ export class Annotator {
         batch.pieces.add(piece);
         batch.lineage.set(piece.id, source);
       }
+      const dirty = session.areaDirtyBoxes || (session.areaDirtyBoxes = []);
+      dirty.push(layer.pdfBoxToCssRect(computeStrokeBBox(stroke), 2));
+      for (const piece of pieces) {
+        dirty.push(layer.pdfBoxToCssRect(computeStrokeBBox(piece), 2));
+      }
       list.splice(index, 1, ...pieces);
-      layer.removeStrokesRendering([stroke], { immediate: true });
-      if (pieces.length) layer.restoreStrokesRendering(pieces, { immediate: true });
+      // 只更新索引/顺序，真正的同步局部重建在本次指针事件末尾统一执行。
+      layer.removeStrokesRendering([stroke], { skipPaint: true });
+      if (pieces.length) layer.restoreStrokesRendering(pieces, { skipPaint: true });
     }
+  }
+
+  #flushAreaDirty(session) {
+    const boxes = session.areaDirtyBoxes;
+    if (!boxes?.length) return;
+    session.areaDirtyBoxes = [];
+    session.layer.rebuildTilesInCssRectsNow(boxes);
   }
 
   #eraseAt(session, clientX, clientY, rect) {
@@ -3750,8 +3793,12 @@ export class Annotator {
     );
     session.lastCssX = cssX;
     session.lastCssY = cssY;
-    if (isArea) this.#eraseAreaAt(session, cssX, cssY, radius);
-    else this.#eraseHits(session, cssX, cssY, radius);
+    if (isArea) {
+      this.#eraseAreaAt(session, cssX, cssY, radius);
+      this.#flushAreaDirty(session);
+    } else {
+      this.#eraseHits(session, cssX, cssY, radius);
+    }
   }
 
   /** 橡皮擦移动：沿上一个点到当前点的路径插值命中，快速划过也不会漏擦 */
@@ -3780,6 +3827,7 @@ export class Annotator {
       session.lastCssY = cssY;
       cursor = { x: cssX, y: cssY };
     }
+    if (isArea) this.#flushAreaDirty(session);
     if (cursor) {
       layer.drawEraserCursorOn(
         session.entry,
@@ -3894,9 +3942,9 @@ export class Annotator {
   }
 
   /**
-   * 新内容默认追加到最顶层。荧光笔保留“叠放：下方”设置时，把新荧光笔放到
-   * **全部图片上方、全部其他笔迹下方**；如果已有图片层级高于目标位置，
-   * 由 #lowerImagesBelowZ 在落笔提交时把图片整体降到新荧光笔下方。
+   * 新内容默认追加到最顶层。荧光笔保留“叠放：下方”设置时，按当前实际层级
+   * 动态插入：位于所有图片之上、当前位于图片之上的全部笔迹之下；
+   * 若图片本身盖在旧笔记上，则新荧光笔落在图片之上，旧笔记仍在图片下方（不移动旧批注）。
    */
   #allocateZIndex(pageIndex, tool) {
     if (tool === 'highlighter' && this.#tools.highlighter.layerOrder === 'below') {
@@ -3906,43 +3954,29 @@ export class Annotator {
       for (const image of images) {
         maxImageZ = Math.max(maxImageZ, this.#imageZ(image));
       }
+      if (Number.isFinite(maxImageZ)) {
+        // 只看“当前确实位于图片上方”的笔迹；位于图片下方的旧笔记保持不动。
+        let minAboveImageZ = Infinity;
+        for (const stroke of strokes) {
+          const z = this.#strokeZ(stroke);
+          if (z > maxImageZ && z < minAboveImageZ) minAboveImageZ = z;
+        }
+        if (Number.isFinite(minAboveImageZ)) {
+          return maxImageZ + (minAboveImageZ - maxImageZ) / 2;
+        }
+        const max = this.#maxPageZ(pageIndex);
+        return Number.isFinite(max) ? max + 0.5 : maxImageZ + 0.5;
+      }
+      // 页面没有图片：下方 = 全部笔迹下方。
       let minStrokeZ = Infinity;
       for (const stroke of strokes) {
         minStrokeZ = Math.min(minStrokeZ, this.#strokeZ(stroke));
       }
       if (Number.isFinite(minStrokeZ)) return minStrokeZ - 0.5;
-      if (Number.isFinite(maxImageZ)) return maxImageZ + 0.5;
       return 0;
     }
     const max = this.#maxPageZ(pageIndex);
     return Number.isFinite(max) ? max + 1 : 0;
-  }
-
-  /**
-   * 把页面上的图片整体降到 limit 以下（保持图片之间原有顺序）。
-   * 只在新荧光笔“下方”模式需要保证高亮在图片之上时调用；返回 zIndex 修改列表，
-   * 由调用方作为一条历史命令记录，撤销时恢复。
-   */
-  #lowerImagesBelowZ(pageIndex, limit) {
-    const images = this.#imagesByPage.get(pageIndex) || [];
-    if (!images.length || !Number.isFinite(limit)) return [];
-    if (!images.some((image) => this.#imageZ(image) >= limit)) return [];
-    const sorted = images
-      .map((image, index) => ({ image, index, z: this.#imageZ(image) }))
-      .sort((a, b) => a.z - b.z || a.index - b.index);
-    const base = limit - 1;
-    const step = 1 / (sorted.length + 1);
-    const changes = [];
-    sorted.forEach((item, i) => {
-      const nextZ = base + step * (i + 1);
-      if (nextZ === item.z) return;
-      changes.push({
-        image: item.image,
-        before: { zIndex: item.z },
-        after: { zIndex: nextZ },
-      });
-    });
-    return changes;
   }
 
   #scheduleActiveDraw() {
@@ -3978,25 +4012,8 @@ export class Annotator {
     }
     const pageIndex = stroke.pageIndex;
     stroke.zIndex = this.#allocateZIndex(pageIndex, stroke.tool);
-    // 荧光笔“下方”需要压在图片之上：若图片当前层级更高，连图片一起降层，
-    // 作为同一条历史记录提交，撤销时图片层级原样恢复。
-    const imageChanges =
-      stroke.tool === 'highlighter' && this.#tools.highlighter.layerOrder === 'below'
-        ? this.#lowerImagesBelowZ(pageIndex, stroke.zIndex)
-        : [];
     const list = this.#ensureList(pageIndex);
-    const addCommand = new AddStrokeCommand({ pageIndex, stroke, index: list.length });
-    this.#history.execute(
-      imageChanges.length
-        ? new CompositeCommand({
-            pageIndex,
-            commands: [
-              addCommand,
-              new ModifyImagesCommand({ pageIndex, changes: imageChanges }),
-            ],
-          })
-        : addCommand
-    );
+    this.#history.execute(new AddStrokeCommand({ pageIndex, stroke, index: list.length }));
     this.#endInteractionIfIdle();
   }
   /* ---------------- UI 订阅 / 调试 ---------------- */
